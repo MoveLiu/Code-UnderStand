@@ -8,12 +8,17 @@ If EMBEDDING_API_URL is not set, ingests jobs, lineage edges, and full-text tsve
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 import requests
+
+
+def content_fingerprint(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 def fetch_embeddings(texts: list[str], api_url: str, api_key: str, model: str) -> list[list[float]]:
@@ -52,17 +57,30 @@ def ingest_artifacts(
 ) -> dict[str, int]:
     import psycopg
 
-    stats = {"jobs": 0, "edges": 0, "chunks": 0, "embedded_chunks": 0, "skipped_embeddings": 0}
+    stats = {
+        "jobs": 0,
+        "edges": 0,
+        "chunks": 0,
+        "embedded_chunks": 0,
+        "reused_embeddings": 0,
+        "skipped_embeddings": 0,
+    }
 
     with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:
-            existing_job_vecs: set[str] = set()
-            existing_chunk_vecs: set[str] = set()
-            if embedding_url and skip_existing_embeddings:
-                cur.execute("SELECT job_id FROM rag_jobs WHERE summary_embedding IS NOT NULL")
-                existing_job_vecs = {r[0] for r in cur.fetchall()}
-                cur.execute("SELECT chunk_id FROM rag_code_chunks WHERE embedding IS NOT NULL")
-                existing_chunk_vecs = {r[0] for r in cur.fetchall()}
+            existing_job_hash: dict[str, tuple[str, bool]] = {}
+            existing_chunk_hash: dict[str, tuple[str, bool]] = {}
+            if skip_existing_embeddings:
+                cur.execute(
+                    "SELECT job_id, COALESCE(metadata->>'content_hash', ''), summary_embedding IS NOT NULL FROM rag_jobs"
+                )
+                for jid, chash, has_vec in cur.fetchall():
+                    existing_job_hash[jid] = (chash, bool(has_vec))
+                cur.execute(
+                    "SELECT chunk_id, COALESCE(metadata->>'content_hash', ''), embedding IS NOT NULL FROM rag_code_chunks"
+                )
+                for cid, chash, has_vec in cur.fetchall():
+                    existing_chunk_hash[cid] = (chash, bool(has_vec))
 
             for art in artifacts:
                 job_id = art["job_id"]
@@ -70,12 +88,20 @@ def ingest_artifacts(
                 lineage = art.get("lineage", {})
                 sources = lineage.get("sources", [])
                 sinks = lineage.get("sinks", [])
+                job_meta = dict(art.get("metadata") or {})
+                j_hash = content_fingerprint(f"{job_id}|{summary}")
+                job_meta["content_hash"] = j_hash
+
+                old_j_hash, old_j_has_vec = existing_job_hash.get(job_id, ("", False))
+                job_vec_unchanged = bool(old_j_has_vec and old_j_hash and old_j_hash == j_hash)
 
                 sum_vec = None
-                if embedding_url and summary and job_id not in existing_job_vecs:
+                if embedding_url and summary and not job_vec_unchanged:
                     sum_vec = vector_literal(
                         fetch_embeddings([summary[:max_embed_chars]], embedding_url, embedding_key, embedding_model)[0]
                     )
+                elif job_vec_unchanged:
+                    stats["reused_embeddings"] += 1
 
                 cur.execute(
                     """
@@ -99,7 +125,11 @@ def ingest_artifacts(
                         sources = EXCLUDED.sources,
                         sinks = EXCLUDED.sinks,
                         metadata = EXCLUDED.metadata,
-                        summary_embedding = COALESCE(EXCLUDED.summary_embedding, rag_jobs.summary_embedding),
+                        summary_embedding = CASE
+                            WHEN EXCLUDED.summary_embedding IS NOT NULL THEN EXCLUDED.summary_embedding
+                            WHEN rag_jobs.metadata->>'content_hash' = EXCLUDED.metadata->>'content_hash' THEN rag_jobs.summary_embedding
+                            ELSE NULL
+                        END,
                         updated_at = NOW()
                     """,
                     (
@@ -113,7 +143,7 @@ def ingest_artifacts(
                         json.dumps(art.get("stream_features", {}), ensure_ascii=False),
                         json.dumps(sources, ensure_ascii=False),
                         json.dumps(sinks, ensure_ascii=False),
-                        json.dumps(art.get("metadata", {}), ensure_ascii=False),
+                        json.dumps(job_meta, ensure_ascii=False),
                         sum_vec,
                     ),
                 )
@@ -194,19 +224,26 @@ def ingest_artifacts(
                     )
                     stats["edges"] += 1
 
-                # Upsert chunks (with optional batched embeddings & resume support)
+                # Upsert chunks with SHA-256 content fingerprint deduplication (reuse unchanged embeddings!)
                 embeddings: list[list[float] | None] = [None] * len(chunks)
-                if embedding_url and chunks:
-                    todo_indices: list[int] = []
-                    todo_texts: list[str] = []
-                    for i, ch in enumerate(chunks):
-                        if skip_existing_embeddings and ch["chunk_id"] in existing_chunk_vecs:
-                            stats["skipped_embeddings"] += 1
-                            continue
+                chunk_hashes: list[str] = []
+                todo_indices: list[int] = []
+                todo_texts: list[str] = []
+
+                for i, ch in enumerate(chunks):
+                    embed_input = f"{ch['symbol']}\n{ch.get('business_summary', '')}\n{ch['code_text'][:max_embed_chars]}"
+                    c_hash = content_fingerprint(embed_input)
+                    chunk_hashes.append(c_hash)
+                    old_hash, old_has_vec = existing_chunk_hash.get(ch["chunk_id"], ("", False))
+                    if skip_existing_embeddings and old_has_vec and (old_hash == c_hash or old_hash == ""):
+                        stats["skipped_embeddings"] += 1
+                        stats["reused_embeddings"] += 1
+                        continue
+                    if embedding_url:
                         todo_indices.append(i)
-                        todo_texts.append(
-                            f"{ch['symbol']}\n{ch.get('business_summary', '')}\n{ch['code_text'][:max_embed_chars]}"
-                        )
+                        todo_texts.append(embed_input)
+
+                if embedding_url and todo_texts:
                     for start in range(0, len(todo_texts), batch_size):
                         batch = todo_texts[start : start + batch_size]
                         vecs = fetch_embeddings(batch, embedding_url, embedding_key, embedding_model)
@@ -214,7 +251,9 @@ def ingest_artifacts(
                             embeddings[todo_indices[start + offset]] = vec
                             stats["embedded_chunks"] += 1
 
-                for ch, vec in zip(chunks, embeddings):
+                for ch, vec, c_hash in zip(chunks, embeddings, chunk_hashes):
+                    ch_meta = dict(ch.get("metadata") or {})
+                    ch_meta["content_hash"] = c_hash
                     cur.execute(
                         """
                         INSERT INTO rag_code_chunks (
@@ -237,7 +276,12 @@ def ingest_artifacts(
                             business_summary = EXCLUDED.business_summary,
                             code_text = EXCLUDED.code_text,
                             metadata = EXCLUDED.metadata,
-                            embedding = COALESCE(EXCLUDED.embedding, rag_code_chunks.embedding),
+                            embedding = CASE
+                                WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+                                WHEN COALESCE(rag_code_chunks.metadata->>'content_hash', '') IN ('', EXCLUDED.metadata->>'content_hash')
+                                    THEN rag_code_chunks.embedding
+                                ELSE NULL
+                            END,
                             updated_at = NOW()
                         """,
                         (
@@ -252,11 +296,21 @@ def ingest_artifacts(
                             json.dumps(ch.get("calls", []), ensure_ascii=False),
                             ch.get("business_summary", ""),
                             ch["code_text"],
-                            json.dumps(ch.get("metadata", {}), ensure_ascii=False),
+                            json.dumps(ch_meta, ensure_ascii=False),
                             vector_literal(vec),
                         ),
                     )
                     stats["chunks"] += 1
+
+                # Remove stale chunks under this job that no longer exist in latest code
+                valid_cids = [ch["chunk_id"] for ch in chunks]
+                if valid_cids:
+                    cur.execute(
+                        "DELETE FROM rag_code_chunks WHERE job_id = %s AND NOT (chunk_id = ANY(%s))",
+                        (job_id, valid_cids),
+                    )
+                else:
+                    cur.execute("DELETE FROM rag_code_chunks WHERE job_id = %s", (job_id,))
 
                 # Commit per job so progress is persisted incrementally
                 conn.commit()

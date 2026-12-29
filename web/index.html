@@ -490,15 +490,21 @@
             <option value="5">5 跳</option>
           </select>
           <button class="btn btn-primary" id="btnLineageQuery" onclick="runLineageQuery()">查询血缘 DAG</button>
+          <button class="btn btn-danger" id="btnBlastRadius" onclick="runBlastRadius()" title="评估改动该表/Topic/作业的下游爆炸半径（Blast Radius）">💥 爆炸半径评估</button>
         </div>
       </div>
       <div id="lineageResultBox" class="hidden" style="margin-bottom:22px;"></div>
 
       <div class="toolbar">
         <div class="toolbar-left" style="width:100%;">
-          <input type="text" id="qSearchText" placeholder="输入自然语言问题或指标/类名（如：逆变器休眠逻辑是怎么实现的？有哪些状态和阈值？）" style="flex:2;min-width:260px;" onkeydown="if(event.key==='Enter') runCodeSearch()" />
-          <input type="text" id="qSearchAsset" placeholder="可选：限定表/Topic（按血缘收窄）" style="flex:1;min-width:170px;" />
-          <select id="askModelSelect" title="选择本次解读使用的大模型（默认选中已配置的默认模型）" style="min-width:170px;">
+          <input type="text" id="qSearchText" placeholder="输入自然语言问题或指标/类名（如：逆变器休眠逻辑是怎么实现的？有哪些状态和阈值？）" style="flex:2;min-width:240px;" onkeydown="if(event.key==='Enter') runCodeSearch()" />
+          <input type="text" id="qSearchAsset" placeholder="可选：限定表/Topic（按血缘收窄）" style="flex:1;min-width:160px;" />
+          <select id="askPersonaSelect" title="根据你的角色切换 AI 解读深度与风格" style="min-width:130px;">
+            <option value="engineer">👨‍💻 研发视角</option>
+            <option value="analyst">📊 业务/分析视角</option>
+            <option value="oncall">🚨 值班排查视角</option>
+          </select>
+          <select id="askModelSelect" title="选择本次解读使用的大模型（默认选中已配置的默认模型）" style="min-width:160px;">
             <option value="">未配置模型</option>
           </select>
           <label class="checkbox-label" title="开启后调用选定的大模型生成中文结构化解读报告">
@@ -967,7 +973,7 @@
           const actionLabel = t.action === "update" ? "[更新 Git + Nacos + DB]" : (t.action === "nacos_pull" ? "[拉取全量 Nacos]" : "[本地同步]");
           const detail = (t.results || []).map(r =>
             r.status === "ok"
-              ? (r.nacos_summary ? `${r.repo}: ${r.nacos_summary}` : `${r.repo}${r.commit_sha ? " @" + r.commit_sha : ""}${r.nacos && r.nacos !== "skipped" ? " [Nacos:" + r.nacos + "]" : ""} (Jobs:${r.jobs ?? 0}, Chunks:${r.chunks ?? 0}, ${r.elapsed_s}s)`)
+              ? (r.nacos_summary ? `${r.repo}: ${r.nacos_summary}` : `${r.repo}${r.commit_sha ? " @" + r.commit_sha : ""}${r.nacos && r.nacos !== "skipped" ? " [Nacos:" + r.nacos + "]" : ""} (Jobs:${r.jobs ?? 0}, Chunks:${r.chunks ?? 0}${r.reused_embeddings ? ", 复用向量:" + r.reused_embeddings : ""}, ${r.elapsed_s}s)`)
               : `${r.repo} [失败: ${r.error}]`
           ).join("；");
           return `
@@ -1459,9 +1465,9 @@
           {
             selector: "edge",
             style: {
-              "width": 1.8,
-              "line-color": "#64748b",
-              "target-arrow-color": "#64748b",
+              "width": data.is_blast_radius ? 2.4 : 1.8,
+              "line-color": data.is_blast_radius ? "#ef4444" : "#64748b",
+              "target-arrow-color": data.is_blast_radius ? "#ef4444" : "#64748b",
               "target-arrow-shape": "triangle",
               "curve-style": "bezier",
               "arrow-scale": 0.9,
@@ -1501,14 +1507,62 @@
         if (name) quickTraceFromNode(name, document.getElementById("qLineageDir").value);
       });
 
-      // Auto-select focus node detail on initial render
-      const focusNode = cyInstance.nodes("[?isFocus]").first();
-      if (focusNode && focusNode.length) {
-        showNodeDetail({
-          ...focusNode.data(),
-          inDeg: focusNode.incomers("edge").length,
-          outDeg: focusNode.outgoers("edge").length,
+      // If blast radius mode, show risk summary in right drawer
+      if (data.is_blast_radius && data.impact) {
+        const imp = data.impact;
+        const rColor = imp.risk_level === "HIGH" ? "#ef4444" : (imp.risk_level === "MEDIUM" ? "#f59e0b" : "#10b981");
+        const drawer = document.getElementById("dagDetailDrawer");
+        if (drawer) {
+          drawer.innerHTML = `
+            <h4 style="color:${rColor};">💥 变更爆炸半径评估 (${imp.risk_level})</h4>
+            <div class="kv-line"><strong>变更源：</strong><span class="mono">${escapeHtml(imp.target)}</span></div>
+            <div class="kv-line"><strong>直接受影响作业 (${imp.direct_jobs.length})：</strong><div class="mono" style="margin-top:2px;">${escapeHtml(imp.direct_jobs.join(", ") || "-")}</div></div>
+            <div class="kv-line"><strong>间接波及作业 (${imp.indirect_jobs.length})：</strong><div class="mono" style="margin-top:2px;">${escapeHtml(imp.indirect_jobs.join(", ") || "-")}</div></div>
+            <div class="kv-line"><strong>受影响结果表 (${imp.affected_tables.length})：</strong><div class="mono" style="margin-top:2px;">${escapeHtml(imp.affected_tables.join(", ") || "-")}</div></div>
+            <div class="kv-line"><strong>受影响 Topic (${imp.affected_topics.length})：</strong><div class="mono" style="margin-top:2px;">${escapeHtml(imp.affected_topics.join(", ") || "-")}</div></div>
+            <div style="margin-top:12px;">
+              <button class="btn btn-danger btn-sm" id="btnImpactAi" onclick="runBlastRadius(true)">🤖 生成 AI 发版风险评估报告</button>
+            </div>
+            ${data.llm && data.llm.llm_used ? `<hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" /><div class="md-body" style="font-size:12.5px;">${renderMarkdown(data.llm.answer_markdown)}</div>` : ""}
+          `;
+        }
+      } else {
+        // Auto-select focus node detail on initial render
+        const focusNode = cyInstance.nodes("[?isFocus]").first();
+        if (focusNode && focusNode.length) {
+          showNodeDetail({
+            ...focusNode.data(),
+            inDeg: focusNode.incomers("edge").length,
+            outDeg: focusNode.outgoers("edge").length,
+          });
+        }
+      }
+    }
+
+    async function runBlastRadius(withAi = false) {
+      const target = document.getElementById("qLineageTarget").value.trim();
+      const max_hops = parseInt(document.getElementById("qLineageHops").value || "4", 10);
+      const model_id = document.getElementById("askModelSelect").value;
+      if (!target) {
+        showToast("请先输入要评估变更的表名、Kafka Topic 或 Job ID", true);
+        return;
+      }
+      const box = document.getElementById("lineageResultBox");
+      box.classList.remove("hidden");
+      box.innerHTML = `<div class="ref-card" style="color:#fca5a5;">正在计算 <code>${escapeHtml(target)}</code> 的下游爆炸半径${withAi ? "并生成 AI 发版风险报告" : ""}...</div>`;
+      try {
+        const res = await fetch("/api/v1/impact", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target, max_hops, use_llm: withAi, model_id })
         });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "爆炸半径分析失败");
+        lastLineageData = data;
+        lineageViewMode = "graph";
+        renderLineageResult(data);
+      } catch (e) {
+        box.innerHTML = `<div class="ref-card" style="color:#fca5a5;">爆炸半径分析出错：${escapeHtml(e.message)}</div>`;
       }
     }
 
@@ -1540,6 +1594,7 @@
       const target_asset = document.getElementById("qSearchAsset").value.trim();
       const use_llm = document.getElementById("optUseLlm").checked;
       const model_id = document.getElementById("askModelSelect").value;
+      const persona = document.getElementById("askPersonaSelect").value || "engineer";
       if (!query) return;
       const btn = document.getElementById("btnCodeSearch");
       const box = document.getElementById("searchResultBox");
@@ -1551,7 +1606,7 @@
         const res = await fetch("/api/v1/ask", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, target_asset, top_k: 5, use_llm, model_id })
+          body: JSON.stringify({ query, target_asset, top_k: 5, use_llm, model_id, persona })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "查询失败");
@@ -1563,7 +1618,10 @@
             <div class="answer-card">
               <div class="answer-header">
                 <strong style="color:#93c5fd;font-size:15px;">🤖 AI 结构化解读报告</strong>
-                <span class="badge b-synced">模型：${escapeHtml(llm.model_name || llm.model)}</span>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <span class="badge b-flink">${escapeHtml(llm.persona_label || "研发视角")}</span>
+                  <span class="badge b-synced">模型：${escapeHtml(llm.model_name || llm.model)}</span>
+                </div>
               </div>
               <div class="md-body">${renderMarkdown(llm.answer_markdown)}</div>
             </div>

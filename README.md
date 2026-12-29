@@ -14,9 +14,9 @@
   * 单库承载作业画像（`rag_jobs`）、多跳血缘与代码调用图（`rag_lineage_edges`，支持递归 CTE 双向追踪）、代码切片与 1024 维 HNSW 向量索引（`rag_code_chunks`）。
   * **双路混合检索（关键词 + `pgvector` 余弦 RRF 融合）+ 可选 Rerank + 1-Hop 代码扩召回**，内置 Embedding 超时自动降级保护。
 * **开箱即用的 Web 管理台与交互式血缘 DAG 图**
-  * **GitLab 项目配置存储与管理**：支持页面新增/编辑 GitLab 解析项目、一键拉取最新代码与 Nacos 配置同步更新数据库、删除项目自动级联清除 PG 与本地缓存。
-  * **交互式血缘 DAG 图（离线内置 `Cytoscape.js + Dagre`）**：支持双向 2~5 跳自动分层排版、缩放拖拽、导出 PNG、单击节点查看流控特征与一键向 AI 提问、双击以节点为中心重绘。
-  * **多模型管理**：支持配置多个 OpenAI 兼容大模型（DeepSeek / Qwen / Ollama / vLLM 等），指定默认模型并在问答时自由切换。
+  * **GitLab 项目配置存储与指纹增量同步**：支持页面新增/编辑 GitLab 解析项目、一键拉取最新代码与 Nacos 配置同步更新数据库；内置 **SHA-256 内容指纹去重**，未变更切片自动复用已有向量，大幅降低 Embedding 开销；删除项目自动级联清除 PG 与本地缓存。
+  * **交互式血缘 DAG 图与变更爆炸半径评估（离线内置 `Cytoscape.js + Dagre`）**：支持双向 2~5 跳自动分层排版、缩放拖拽、导出 PNG、单击节点查看流控特征与一键向 AI 提问、双击重绘；内置 **Blast Radius（爆炸半径）** 风险定级与下游红线高亮，支持一键生成 AI 发版风险评估报告。
+  * **多模型管理与角色自适应问答（Persona-Adaptive QA）**：支持配置多个 OpenAI 兼容大模型自由切换，并支持按 **研发视角 / 业务分析视角 / 值班排查视角** 动态调整 AI 解读深度与输出结构。
 * **生态集成就绪**
   * **标准 MCP Server**（`mcp_server/server.py`）：暴露 `query_lineage`、`search_code_and_logic`、`get_job_card`、`get_recent_mr_diff`，无缝接入 Cursor / Claude / Antigravity。
   * **Dify 外部知识库兼容接口**：原生提供 `POST /retrieval`，可直接挂载为 Dify External Knowledge API。

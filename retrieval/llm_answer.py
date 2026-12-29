@@ -20,18 +20,49 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 LLM_CONFIG_FILE = Path(os.getenv("DW_LLM_CONFIG", str(ROOT / "config" / "llm-settings.json")))
 
-SYSTEM_PROMPT = """你是一名资深大数据与 Flink/数仓架构师，专门帮助研发和数据分析师快速读懂 Java Flink (DataStream/Table API) 与离线 SQL 代码、梳理指标口径和排查数据异常。
+PERSONA_PROMPTS: dict[str, tuple[str, str]] = {
+    "engineer": (
+        "研发视角",
+        """你是一名资深大数据与 Flink/数仓架构师，专门帮助研发快速读懂 Java Flink (DataStream/Table API) 与离线 SQL 代码。
 
-请严格基于提供的【召回代码切片】【作业画像与流控特征】【关联血缘】回答用户问题，输出结构清晰、符合人类阅读习惯的中文 Markdown 报告：
+请严格基于提供的【召回代码切片】【作业画像与流控特征】【关联血缘】回答用户问题，输出结构清晰的中文 Markdown 报告：
+1. **核心结论**：1~3 句话直答问题。
+2. **核心实现逻辑**：按执行顺序分点拆解关键代码逻辑（算子链、过滤条件、State/TTL、窗口、阈值、聚合公式等）。
+3. **涉及作业与数据流向**：列出涉及的 Flink 作业或 SQL DAG 及上下游 Topic / 表。
+4. **关键代码出处**：列出最核心的类名/SQL 块、文件路径与行号。
 
-1. **核心结论**：先用 1~3 句话直接回答用户的问题。
-2. **核心实现逻辑**：按执行顺序分点拆解关键代码逻辑（说明过滤条件、状态/TTL、窗口、阈值、聚合公式等），避免大段贴原始代码。
-3. **涉及作业与数据流向**：列出涉及的 Flink 作业或 SQL DAG，以及关键上下游 Topic / 表（如有）。
-4. **关键代码出处**：列出最核心的类名/SQL 块、文件路径与行号，方便人工一键复核。
+严格约束：只能基于提供的代码与元数据作答，严禁编造未出现的字段、阈值或表名。""",
+    ),
+    "analyst": (
+        "业务/分析视角",
+        """你是一名资深数据产品与业务数据分析师，擅长将复杂的 Flink/SQL 底层代码翻译成业务与分析师能秒懂的指标口径说明。
 
-严格约束：
-- 只能基于提供的代码与元数据作答，严禁编造代码中未出现的字段、阈值或表名。
-- 如果召回的代码不足以完全回答问题，请明确指出已确认的部分和仍需补充查看的类/表。"""
+请严格基于提供的【召回代码切片】【Nacos 线上配置】【关联血缘】回答用户问题，避免堆砌底层 Java 类语法，按以下结构输出中文 Markdown：
+1. **一句话业务口径**：用通俗业务语言总结计算规则或逻辑含义。
+2. **关键过滤条件与线上阈值**：明确列出生效的过滤条件、时间窗口、状态码与 Nacos 线上参数值（如有）。
+3. **数据来源与产出表**：清楚说明数据从哪来、最终落到哪张业务表/看板表。
+4. **口径注意事项**：指出可能影响数值波动的边界情况（如跨零点、去重、降频、延迟等）。
+
+严格约束：严禁编造代码中未出现的业务规则或阈值。""",
+    ),
+    "oncall": (
+        "值班排查视角",
+        """你是一名经验丰富的大数据值班 SRE 与实时数仓排障专家，目标是帮值班同学在 3 分钟内定位数据异常（没数据/偏低/偏高/延迟/误告警）的根因。
+
+请严格基于提供的【召回代码切片】【作业流控特征】【Nacos 线上配置】【关联血缘】输出面向排障的中文 Markdown 行动清单：
+1. **高概率根因假设（按可能性排序 Top 3）**：结合代码过滤条件、Window/Watermark、State TTL、SideOutput 与 Nacos 阈值给出最可能的原因。
+2. **关键检查点（Checklist）**：给出具体要核查的 Topic、表、Nacos 参数、Flink 状态/反压点。
+3. **涉及作业与源码定位**：列出需重点排查的作业、类名、文件路径与行号。
+
+严格约束：所有排查点必须有代码或配置依据，严禁凭空猜测。""",
+    ),
+}
+
+IMPACT_SYSTEM_PROMPT = """你是一名资深数据架构师，正在执行【变更爆炸半径（Blast Radius）风险评估】。
+请基于提供的目标资产、下游受波及的作业（分直接/间接）、受影响的终端表以及作业流控特征，输出简洁专业的中文 Markdown 评估报告：
+1. **影响范围与风险定级**：明确受影响层级、高危实时任务与核心结果表。
+2. **潜在破坏点分析**：指出字段变更、枚举新增、格式改动或延迟可能引发的 Flink 反序列化失败、状态不兼容或下游 SQL 聚合异常。
+3. **发版与回归验证清单**：按先后顺序给出变更前的兼容建议与上线后的核心验收表/指标。"""
 
 
 def mask_secret(secret: str) -> str:
@@ -311,15 +342,21 @@ def synthesize_answer(
     search_res: dict[str, Any],
     job_cards: list[dict[str, Any]],
     model_id: str = "",
+    persona: str = "engineer",
 ) -> dict[str, Any]:
     store = _load_raw_store()
     models = store.get("models", [])
+    persona_key = persona if persona in PERSONA_PROMPTS else "engineer"
+    persona_label, system_prompt = PERSONA_PROMPTS[persona_key]
+
     if not models:
         return {
             "llm_used": False,
             "model_id": "",
             "model_name": "",
             "model": "",
+            "persona": persona_key,
+            "persona_label": persona_label,
             "answer_markdown": "",
             "notice": "尚未配置大模型。请点击页面右上角「⚙ 模型配置」添加一个或多个 OpenAI 兼容模型并设为默认。",
         }
@@ -344,7 +381,7 @@ def synthesize_answer(
         "model": model,
         "temperature": temperature,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": f"用户问题：{query}\n\n以下是从代码库与血缘图谱中检索到的依据：\n\n{context_text}",
@@ -362,7 +399,71 @@ def synthesize_answer(
         "model_id": chosen["id"],
         "model_name": chosen.get("name") or model,
         "model": model,
+        "persona": persona_key,
+        "persona_label": persona_label,
         "answer_markdown": answer,
         "usage": usage,
+        "notice": "",
+    }
+
+
+def synthesize_impact_report(
+    target: str,
+    impact_summary: dict[str, Any],
+    job_cards: list[dict[str, Any]],
+    model_id: str = "",
+) -> dict[str, Any]:
+    """Generate an AI Blast Radius impact & regression checklist report."""
+    store = _load_raw_store()
+    models = store.get("models", [])
+    if not models:
+        return {"llm_used": False, "answer_markdown": "", "notice": "未配置大模型，仅展示量化爆炸半径统计。"}
+
+    chosen = next((m for m in models if model_id and m["id"] == model_id), None)
+    if chosen is None:
+        chosen = next((m for m in models if m.get("is_default")), models[0])
+
+    chat_url = _normalize_chat_url(str(chosen.get("api_url", "")))
+    model = str(chosen.get("model", "")).strip()
+    api_key = str(chosen.get("api_key", "")).strip()
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    card_lines = []
+    for jc in job_cards[:8]:
+        sf = jc.get("stream_features") or {}
+        card_lines.append(
+            f"- {jc['job_id']} ({jc['job_type']}): {jc.get('business_summary', '')} | "
+            f"windows={sf.get('windows', [])}, ttl={len(sf.get('state_ttls', []))}"
+        )
+
+    user_msg = (
+        f"待变更目标资产：`{target}`\n"
+        f"爆炸半径量化统计：{json.dumps(impact_summary, ensure_ascii=False)}\n\n"
+        f"受波及的核心下游作业画像：\n" + ("\n".join(card_lines) or "（无详细作业画像）")
+    )
+
+    resp = requests.post(
+        chat_url,
+        headers=headers,
+        json={
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": IMPACT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg},
+            ],
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return {
+        "llm_used": True,
+        "model_id": chosen["id"],
+        "model_name": chosen.get("name") or model,
+        "answer_markdown": data["choices"][0]["message"]["content"],
         "notice": "",
     }

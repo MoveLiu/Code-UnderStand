@@ -732,11 +732,10 @@ class RepoManager:
                             chunks_list.append(nacos_chunk)
                             parsed_artifacts[0]["chunks"] = chunks_list
 
-                    # Ingest into PG (replace old rows for this repo so DB reflects latest code & Nacos config)
+                    # Incremental fingerprint upsert into PG (preserves unchanged embeddings, prunes deleted jobs/chunks)
                     before_del = {"jobs_deleted": 0, "edges_deleted": 0, "chunks_deleted": 0}
                     ingest_stats: dict[str, Any] = {"jobs": len(parsed_artifacts), "chunks": 0, "edges": 0}
                     if self.mode == "postgres":
-                        before_del = self._delete_repo_from_pg(repo_name)
                         if parsed_artifacts:
                             from ingestion.ingest_pg import ingest_artifacts
 
@@ -748,11 +747,17 @@ class RepoManager:
                                 embedding_model=embedding_model,
                                 batch_size=2,
                                 max_embed_chars=600,
+                                skip_existing_embeddings=True,
                             )
+                            # Prune jobs that no longer exist in this repository
+                            valid_jids = [a["job_id"] for a in parsed_artifacts]
+                            before_del = self._prune_stale_jobs_in_pg(repo_name, valid_jids)
                             if embed_job_summaries and not embed_chunks and embedding_url:
                                 self._embed_repo_job_summaries(repo_name, embedding_url, embedding_key, embedding_model)
                             if nacos_cfg and not embed_chunks and embedding_url:
                                 self._embed_repo_nacos_chunk(repo_name, embedding_url, embedding_key, embedding_model)
+                        else:
+                            before_del = self._delete_repo_from_pg(repo_name)
                     else:
                         self._upsert_repo_in_json(repo_name, parsed_artifacts)
                         ingest_stats["chunks"] = sum(len(a.get("chunks", [])) for a in parsed_artifacts)
@@ -918,6 +923,19 @@ class RepoManager:
             "edges_deleted": edges_del,
             "chunks_deleted": chunks_del,
         }
+
+    def _prune_stale_jobs_in_pg(self, repo_name: str, valid_job_ids: list[str]) -> dict[str, int]:
+        import psycopg
+
+        with psycopg.connect(self.pg_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM rag_jobs WHERE repo_name = %s AND NOT (job_id = ANY(%s))",
+                    (repo_name, valid_job_ids),
+                )
+                jobs_del = cur.rowcount or 0
+            conn.commit()
+        return {"jobs_deleted": jobs_del, "edges_deleted": 0, "chunks_deleted": 0}
 
     def _purge_local_caches(self, repo_name: str) -> list[str]:
         removed: list[str] = []

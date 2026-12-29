@@ -40,6 +40,7 @@ from retrieval.llm_answer import (
     save_llm_settings,
     set_default_llm_model,
     synthesize_answer,
+    synthesize_impact_report,
     upsert_llm_model,
 )
 from services.repo_manager import RepoManager
@@ -319,6 +320,75 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                 top_k = int(setting.get("top_k", 6))
                 threshold = float(setting.get("score_threshold", 0.0))
                 self._send_json(200, format_dify_retrieval(query, top_k, threshold))
+            elif path == "/api/v1/impact":
+                target = str(body.get("target", "")).strip()
+                if not target:
+                    self._send_json(400, {"error": "target is required"})
+                    return
+                max_hops = int(body.get("max_hops", 4))
+                use_llm = bool(body.get("use_llm", False))
+                model_id = str(body.get("model_id", "")).strip()
+
+                down = ENGINE.query_lineage(target=target, direction="downstream", max_hops=max_hops)
+                edges = down.get("edges", [])
+                direct_jobs: set[str] = set()
+                indirect_jobs: set[str] = set()
+                affected_tables: set[str] = set()
+                affected_topics: set[str] = set()
+                for e in edges:
+                    hop = int(e.get("hop", 1))
+                    if e.get("dst_type") == "job":
+                        if hop == 1:
+                            direct_jobs.add(e["dst_name"])
+                        else:
+                            indirect_jobs.add(e["dst_name"])
+                    elif e.get("dst_type") == "table":
+                        affected_tables.add(e["dst_name"])
+                    elif e.get("dst_type") == "kafka_topic":
+                        affected_topics.add(e["dst_name"])
+
+                all_jobs = sorted(direct_jobs | indirect_jobs)
+                total_impact = len(all_jobs) + len(affected_tables)
+                risk_level = "HIGH" if total_impact >= 8 else ("MEDIUM" if total_impact >= 3 else "LOW")
+
+                impact_summary = {
+                    "target": target,
+                    "max_hops": max_hops,
+                    "risk_level": risk_level,
+                    "direct_jobs": sorted(direct_jobs),
+                    "indirect_jobs": sorted(indirect_jobs - direct_jobs),
+                    "affected_tables": sorted(affected_tables),
+                    "affected_topics": sorted(affected_topics),
+                    "total_edges": len(edges),
+                }
+
+                job_cards: list[dict[str, Any]] = []
+                for jid in all_jobs[:8]:
+                    cr = ENGINE.get_job_card(jid)
+                    if cr.get("jobs"):
+                        job_cards.append(cr["jobs"][0])
+
+                llm_report = (
+                    synthesize_impact_report(target, impact_summary, job_cards, model_id=model_id)
+                    if use_llm and edges
+                    else {"llm_used": False, "answer_markdown": "", "notice": ""}
+                )
+
+                self._send_json(
+                    200,
+                    {
+                        "mode": down["mode"],
+                        "target": target,
+                        "direction": "downstream",
+                        "max_hops": max_hops,
+                        "is_blast_radius": True,
+                        "impact": impact_summary,
+                        "related_jobs": all_jobs,
+                        "edges": edges,
+                        "edge_count": len(edges),
+                        "llm": llm_report,
+                    },
+                )
             elif path == "/api/v1/lineage":
                 target = body["target"]
                 direction = body.get("direction", "upstream")
@@ -368,6 +438,7 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                 top_k = int(body.get("top_k", 5))
                 use_llm = bool(body.get("use_llm", True))
                 model_id = str(body.get("model_id", "")).strip()
+                persona = str(body.get("persona", "engineer")).strip() or "engineer"
 
                 search_res = ENGINE.search_code_and_logic(
                     query=query,
@@ -394,9 +465,10 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                         search_res=search_res,
                         job_cards=job_cards,
                         model_id=model_id,
+                        persona=persona,
                     )
                     if use_llm
-                    else {"llm_used": False, "model_id": "", "model_name": "", "model": "", "answer_markdown": "", "notice": "已关闭大模型解读，仅展示结构化代码检索结果。"}
+                    else {"llm_used": False, "model_id": "", "model_name": "", "model": "", "persona": persona, "persona_label": persona, "answer_markdown": "", "notice": "已关闭大模型解读，仅展示结构化代码检索结果。"}
                 )
                 self._send_json(
                     200,
