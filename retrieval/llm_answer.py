@@ -295,8 +295,55 @@ def _normalize_chat_url(base_or_full: str) -> str:
     return url + "/v1/chat/completions"
 
 
-def build_rag_context(search_res: dict[str, Any], job_cards: list[dict[str, Any]]) -> str:
+CHAIN_ADDENDUM = """
+
+【链路串联分析模式已开启】
+提供的依据已经按真实的血缘上下游顺序（上游生产 → 核心处理 → 下游消费）组织。请在回答中务必做到：
+1. 先给出一条清晰的 **端到端全景链路**（标明 `源 Topic/表 → 作业 A → 中间 Topic/表 → 作业 B → 目标`）。
+2. 按 **上游 → 核心 → 下游** 的顺序逐跳拆解每一环的逻辑、过滤条件与 Nacos 线上阈值。
+3. 明确指出 **跨环节的衔接关系与潜在口径/延迟风险**（如上游计算输出的状态或降频结果，下游消费时如何二次处理）。"""
+
+
+def build_rag_context(
+    search_res: dict[str, Any],
+    job_cards: list[dict[str, Any]],
+    lineage_chain: dict[str, Any] | None = None,
+) -> str:
     parts: list[str] = []
+
+    # When multi-job lineage chaining is active, organize context in topological order
+    if lineage_chain and lineage_chain.get("enabled") and lineage_chain.get("stages"):
+        edges = lineage_chain.get("chain_edges") or []
+        if edges:
+            edge_lines = [
+                f"- ({e['src_type']}) `{e['src_name']}` ──▶ ({e['dst_type']}) `{e['dst_name']}`"
+                for e in edges[:20]
+            ]
+            parts.append("## 端到端血缘串联拓扑\n" + "\n".join(edge_lines))
+
+        stage_cn = {"upstream": "上游生产环节", "core": "核心计算环节", "downstream": "下游消费环节"}
+        for idx, st in enumerate(lineage_chain["stages"], start=1):
+            role_label = stage_cn.get(st["stage"], st["stage"])
+            jid = st["job_id"]
+            jc = st.get("job_card") or {}
+            sf = jc.get("stream_features") or {}
+            srcs = [s["name"] for s in (jc.get("sources") or [])[:8]]
+            sinks = [s["name"] for s in (jc.get("sinks") or [])[:8]]
+
+            block = [
+                f"## 第 {idx} 环【{role_label}】：`{jid}` ({jc.get('job_type', '')})",
+                f"- 摘要：{jc.get('business_summary', '')}",
+                f"- Sources: {', '.join(srcs) or '-'} ｜ Sinks: {', '.join(sinks) or '-'}",
+                f"- 流控特征: windows={sf.get('windows', [])}, state_ttls={sf.get('state_ttls', [])[:2]}, side_outputs={sf.get('side_outputs', [])[:2]}",
+            ]
+            for ch in st.get("chunks", [])[:3]:
+                code = (ch.get("code_text") or "")[:4500]
+                block.append(
+                    f"### 源码 `{ch['symbol']}` ({ch['chunk_type']}, `{ch['file_path']}` L{ch.get('start_line', 1)}-L{ch.get('end_line', 1)})\n"
+                    f"```\n{code}\n```"
+                )
+            parts.append("\n".join(block))
+        return "\n\n".join(parts)
 
     if job_cards:
         parts.append("## 涉及作业画像与流控特征")
@@ -343,11 +390,15 @@ def synthesize_answer(
     job_cards: list[dict[str, Any]],
     model_id: str = "",
     persona: str = "engineer",
+    lineage_chain: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     store = _load_raw_store()
     models = store.get("models", [])
     persona_key = persona if persona in PERSONA_PROMPTS else "engineer"
     persona_label, system_prompt = PERSONA_PROMPTS[persona_key]
+    chain_active = bool(lineage_chain and lineage_chain.get("enabled"))
+    if chain_active:
+        system_prompt = system_prompt + CHAIN_ADDENDUM
 
     if not models:
         return {
@@ -357,6 +408,7 @@ def synthesize_answer(
             "model": "",
             "persona": persona_key,
             "persona_label": persona_label,
+            "chain_used": chain_active,
             "answer_markdown": "",
             "notice": "尚未配置大模型。请点击页面右上角「⚙ 模型配置」添加一个或多个 OpenAI 兼容模型并设为默认。",
         }
@@ -372,7 +424,7 @@ def synthesize_answer(
     api_key = str(chosen.get("api_key", "")).strip()
     temperature = float(chosen.get("temperature", 0.2))
 
-    context_text = build_rag_context(search_res, job_cards)
+    context_text = build_rag_context(search_res, job_cards, lineage_chain=lineage_chain)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -401,6 +453,7 @@ def synthesize_answer(
         "model": model,
         "persona": persona_key,
         "persona_label": persona_label,
+        "chain_used": chain_active,
         "answer_markdown": answer,
         "usage": usage,
         "notice": "",

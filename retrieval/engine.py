@@ -704,6 +704,103 @@ class CodeRagEngine:
                                 return extra
         return extra
 
+    # ------------------------------------------------------------------
+    # 4. Lineage-Guided Multi-Hop Context Chaining (Upstream -> Core -> Downstream)
+    # ------------------------------------------------------------------
+    def build_lineage_chain(
+        self,
+        query: str,
+        initial_results: list[dict[str, Any]],
+        target_asset: str = "",
+        max_chain_jobs: int = 5,
+    ) -> dict[str, Any]:
+        """Build an ordered upstream -> core -> downstream job chain with targeted code & Nacos chunks per hop."""
+        seed = target_asset.strip()
+        seed_is_job = False
+        if not seed and initial_results:
+            seed = initial_results[0].get("job_id", "")
+            seed_is_job = True
+        if not seed:
+            return {"enabled": False, "seed": "", "chain_edges": [], "stages": []}
+
+        up = self.query_lineage(target=seed, direction="upstream", max_hops=2)
+        down = self.query_lineage(target=seed, direction="downstream", max_hops=2)
+
+        # Merge unique lineage edges around seed
+        seen_e: set[tuple[str, str, str, str]] = set()
+        chain_edges: list[dict[str, Any]] = []
+        for e in up.get("edges", []) + down.get("edges", []):
+            key = (e["src_type"], e["src_name"], e["dst_type"], e["dst_name"])
+            if key not in seen_e:
+                seen_e.add(key)
+                chain_edges.append(e)
+
+        # Prioritize jobs that also appeared in initial retrieval hits
+        hit_rank: dict[str, int] = {}
+        for idx, ch in enumerate(initial_results):
+            jid = ch.get("job_id", "")
+            if jid and jid not in hit_rank:
+                hit_rank[jid] = idx
+
+        up_jobs = [j for j in up.get("related_jobs", []) if j != seed]
+        down_jobs = [j for j in down.get("related_jobs", []) if j != seed and j not in up_jobs]
+        core_jobs = [seed] if seed_is_job else []
+        if not core_jobs and initial_results:
+            top_jid = initial_results[0].get("job_id", "")
+            if top_jid:
+                core_jobs = [top_jid]
+                up_jobs = [j for j in up_jobs if j != top_jid]
+                down_jobs = [j for j in down_jobs if j != top_jid]
+
+        up_jobs.sort(key=lambda j: (0 if j in hit_rank else 1, hit_rank.get(j, 999), j))
+        down_jobs.sort(key=lambda j: (0 if j in hit_rank else 1, hit_rank.get(j, 999), j))
+
+        # Assemble ordered chain (cap total jobs to keep LLM context focused)
+        ordered: list[tuple[str, str]] = []
+        for j in up_jobs[:2]:
+            ordered.append(("upstream", j))
+        for j in core_jobs[:1]:
+            ordered.append(("core", j))
+        remaining = max(0, max_chain_jobs - len(ordered))
+        for j in down_jobs[:remaining]:
+            ordered.append(("downstream", j))
+
+        # Fetch Job Card + targeted chunks (top relevant + Nacos config) for each job in chain
+        stages: list[dict[str, Any]] = []
+        for stage_role, jid in ordered:
+            card_res = self.get_job_card(jid)
+            jcard = (card_res.get("jobs") or [None])[0]
+            scoped = self.search_code_and_logic(
+                query=query, job_id=jid, top_k=2, expand_1hop=False
+            )
+            hop_chunks = list(scoped.get("results", []))
+
+            # Ensure sanitized Nacos config chunk is included if present for this job
+            if not any(c.get("chunk_id", "").endswith("::nacos_config") for c in hop_chunks):
+                nacos_scoped = self.search_code_and_logic(
+                    query="nacos.properties", job_id=jid, top_k=1, expand_1hop=False
+                )
+                for nc in nacos_scoped.get("results", []):
+                    if nc.get("chunk_id", "").endswith("::nacos_config"):
+                        hop_chunks.append(nc)
+                        break
+
+            stages.append(
+                {
+                    "stage": stage_role,
+                    "job_id": jid,
+                    "job_card": jcard,
+                    "chunks": hop_chunks,
+                }
+            )
+
+        return {
+            "enabled": len(stages) >= 2,
+            "seed": seed,
+            "chain_edges": chain_edges[:25],
+            "stages": stages,
+        }
+
     @staticmethod
     def _row_to_chunk(r: tuple[Any, ...]) -> dict[str, Any]:
         return {

@@ -439,6 +439,7 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                 use_llm = bool(body.get("use_llm", True))
                 model_id = str(body.get("model_id", "")).strip()
                 persona = str(body.get("persona", "engineer")).strip() or "engineer"
+                chain_lineage = bool(body.get("chain_lineage", True))
 
                 search_res = ENGINE.search_code_and_logic(
                     query=query,
@@ -447,7 +448,19 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                     top_k=top_k,
                     expand_1hop=True,
                 )
-                # Collect Job Cards for top hit jobs to enrich LLM context
+                # Build multi-hop upstream -> core -> downstream chain if enabled
+                lineage_chain = (
+                    ENGINE.build_lineage_chain(
+                        query=query,
+                        initial_results=search_res.get("results", []),
+                        target_asset=target_asset or job_id,
+                        max_chain_jobs=5,
+                    )
+                    if chain_lineage
+                    else {"enabled": False, "seed": "", "chain_edges": [], "stages": []}
+                )
+
+                # Collect Job Cards for top hit jobs
                 hit_job_ids: list[str] = []
                 for ch in search_res.get("results", []):
                     jid = ch.get("job_id", "")
@@ -466,10 +479,20 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                         job_cards=job_cards,
                         model_id=model_id,
                         persona=persona,
+                        lineage_chain=lineage_chain,
                     )
                     if use_llm
-                    else {"llm_used": False, "model_id": "", "model_name": "", "model": "", "persona": persona, "persona_label": persona, "answer_markdown": "", "notice": "已关闭大模型解读，仅展示结构化代码检索结果。"}
+                    else {"llm_used": False, "model_id": "", "model_name": "", "model": "", "persona": persona, "persona_label": persona, "chain_used": False, "answer_markdown": "", "notice": "已关闭大模型解读，仅展示结构化代码检索结果。"}
                 )
+                chain_summary = {
+                    "enabled": bool(lineage_chain.get("enabled")),
+                    "seed": lineage_chain.get("seed", ""),
+                    "edge_count": len(lineage_chain.get("chain_edges", [])),
+                    "stages": [
+                        {"stage": s["stage"], "job_id": s["job_id"], "chunk_count": len(s.get("chunks", []))}
+                        for s in lineage_chain.get("stages", [])
+                    ],
+                }
                 self._send_json(
                     200,
                     {
@@ -477,6 +500,7 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                         "mode": search_res["mode"],
                         "scoped_jobs": search_res.get("scoped_jobs", []),
                         "reranker_used": search_res.get("reranker_used", False),
+                        "lineage_chain": chain_summary,
                         "llm": llm_res,
                         "job_cards": job_cards,
                         "results": search_res.get("results", []),

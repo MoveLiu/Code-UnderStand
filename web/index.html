@@ -507,6 +507,9 @@
           <select id="askModelSelect" title="选择本次解读使用的大模型（默认选中已配置的默认模型）" style="min-width:160px;">
             <option value="">未配置模型</option>
           </select>
+          <label class="checkbox-label" title="开启后自动追踪上下游血缘，将串联的多作业代码与 Nacos 配置按拓扑顺序喂给大模型做端到端解读">
+            <input type="checkbox" id="optChainLineage" checked /> 链路串联
+          </label>
           <label class="checkbox-label" title="开启后调用选定的大模型生成中文结构化解读报告">
             <input type="checkbox" id="optUseLlm" checked /> 大模型解读
           </label>
@@ -1360,6 +1363,7 @@
                 <span style="color:var(--muted);">（滚轮缩放｜单击看详情｜双击重绘）</span>
               </div>
               <div style="display:flex;gap:6px;">
+                <button class="btn btn-primary btn-sm" onclick="chainAskCurrentGraph()" title="把当前画布上的上下游作业串联起来交给大模型做端到端解读">🤖 串联解读当前链路</button>
                 <button class="btn btn-ghost btn-sm" onclick="fitLineageGraph()">自适应居中</button>
                 <button class="btn btn-ghost btn-sm" onclick="exportLineagePng()">导出 PNG</button>
               </div>
@@ -1589,40 +1593,62 @@
       }
     }
 
+    function chainAskCurrentGraph() {
+      const target = (lastLineageData && lastLineageData.target) || document.getElementById("qLineageTarget").value.trim();
+      if (!target) return;
+      document.getElementById("qSearchText").value = `请端到端串联分析围绕 ${target} 的上下游完整处理链路、各环节核心逻辑、Nacos 阈值及衔接风险`;
+      document.getElementById("qSearchAsset").value = target;
+      document.getElementById("optChainLineage").checked = true;
+      document.getElementById("optUseLlm").checked = true;
+      document.getElementById("qSearchText").scrollIntoView({ behavior: "smooth", block: "center" });
+      runCodeSearch();
+    }
+
     async function runCodeSearch() {
       const query = document.getElementById("qSearchText").value.trim();
       const target_asset = document.getElementById("qSearchAsset").value.trim();
       const use_llm = document.getElementById("optUseLlm").checked;
+      const chain_lineage = document.getElementById("optChainLineage").checked;
       const model_id = document.getElementById("askModelSelect").value;
       const persona = document.getElementById("askPersonaSelect").value || "engineer";
       if (!query) return;
       const btn = document.getElementById("btnCodeSearch");
       const box = document.getElementById("searchResultBox");
       btn.disabled = true;
-      btn.textContent = use_llm ? "检索并生成解读中..." : "检索中...";
+      btn.textContent = use_llm ? (chain_lineage ? "串联上下游并生成解读中..." : "检索并生成解读中...") : "检索中...";
       box.classList.remove("hidden");
-      box.innerHTML = '<div class="answer-card" style="color:var(--muted);">正在执行双路混合检索（关键词 + pgvector BGE-M3）并整理结果，请稍候...</div>';
+      box.innerHTML = `<div class="answer-card" style="color:var(--muted);">正在执行双路混合检索${chain_lineage ? " + 上下游血缘链路串联" : ""}并整理结果，请稍候...</div>`;
       try {
         const res = await fetch("/api/v1/ask", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, target_asset, top_k: 5, use_llm, model_id, persona })
+          body: JSON.stringify({ query, target_asset, top_k: 5, use_llm, model_id, persona, chain_lineage })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "查询失败");
 
         let html = "";
+        const chain = data.lineage_chain || {};
+        const chainBar = (chain.enabled && (chain.stages || []).length >= 2)
+          ? `<div style="font-size:12px;background:rgba(124,58,237,0.12);border:1px solid rgba(168,85,247,0.4);border-radius:8px;padding:8px 12px;margin-bottom:12px;color:#e9d5ff;">
+               <strong>🔗 已串联 ${chain.stages.length} 个上下游作业（${chain.edge_count} 条血缘边）：</strong>
+               ${chain.stages.map(s => `<span class="badge b-other" style="margin:0 4px;">${s.stage === 'upstream' ? '上游' : (s.stage === 'core' ? '核心' : '下游')}</span><span class="mono">${escapeHtml(s.job_id.split('::')[0])}</span>`).join(' <span style="color:#60a5fa;">──▶</span> ')}
+             </div>`
+          : "";
+
         const llm = data.llm || {};
         if (llm.llm_used && llm.answer_markdown) {
           html += `
             <div class="answer-card">
               <div class="answer-header">
-                <strong style="color:#93c5fd;font-size:15px;">🤖 AI 结构化解读报告</strong>
+                <strong style="color:#93c5fd;font-size:15px;">🤖 AI ${llm.chain_used ? "端到端链路串联" : "结构化"}解读报告</strong>
                 <div style="display:flex;gap:8px;align-items:center;">
+                  ${llm.chain_used ? '<span class="badge b-sql">🔗 链路串联</span>' : ''}
                   <span class="badge b-flink">${escapeHtml(llm.persona_label || "研发视角")}</span>
                   <span class="badge b-synced">模型：${escapeHtml(llm.model_name || llm.model)}</span>
                 </div>
               </div>
+              ${chainBar}
               <div class="md-body">${renderMarkdown(llm.answer_markdown)}</div>
             </div>
           `;
