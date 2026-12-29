@@ -26,7 +26,7 @@ except ImportError:
 from retrieval.engine import CodeRagEngine
 from retrieval.gitlab_diff import get_recent_mr_diff as _get_recent_mr_diff
 
-mcp = _MCPServer("dw-code-rag")
+mcp = _MCPServer("Code-UnderStand")
 _engine: CodeRagEngine | None = None
 
 

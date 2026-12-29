@@ -1,4 +1,4 @@
-# DW Code RAG
+# Code-UnderStand
 
 <p align="center">
   <b>Code-to-Lineage RAG, Blast Radius &amp; MCP Engine for Java Flink, Offline SQL &amp; Nacos Configs</b>
@@ -18,14 +18,14 @@
 
 ---
 
-## Why DW Code RAG?
+## Why Code-UnderStand?
 
 Generic document RAG tools break down on data engineering repositories:
 - Fixed-size text chunking splits **Java Flink DataStream** operators (`ProcessFunction` / `AggregateFunction`) and loses cross-file references (`Main -> Operator -> POJO -> Constants`).
 - Data lineage is hidden across **Nacos runtime configs**, **Kafka Topics**, **CDC sources**, and **offline SQL DAGs** (e.g., DolphinScheduler & Hologres `ATTACH PARTITION`).
 - Answering *"Why did this metric drop?"* requires combining **static code + multi-hop lineage + live Nacos business thresholds**.
 
-**DW Code RAG** solves this with deterministic AST/SQL parsing, sanitized Nacos config fusion, a unified **PostgreSQL + `pgvector`** hybrid graph-vector backend, an interactive **Cytoscape + Dagre** lineage/blast-radius UI, and a standard **MCP Server**.
+**Code-UnderStand** solves this with deterministic AST/SQL parsing, sanitized Nacos config fusion, a unified **PostgreSQL + `pgvector`** hybrid graph-vector backend, an interactive **Cytoscape + Dagre** lineage/blast-radius UI, and a standard **MCP Server**.
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 ## Project Structure
 
 ```text
-dw-code-rag/
+Code-UnderStand/
 ├── Dockerfile                        # Multi-stage build (Maven JavaParser + Python/JRE runtime)
 ├── docker-compose.yml                # Local PostgreSQL 16 + pgvector
 ├── docker-compose.prod.yml           # Production container compose
@@ -147,9 +147,9 @@ python mcp_server/http_api.py --host 0.0.0.0 --port 8091
 ```json
 {
   "mcpServers": {
-    "dw-code-rag": {
+    "Code-UnderStand": {
       "command": "python",
-      "args": ["/path/to/dw-code-rag/mcp_server/server.py", "stdio"],
+      "args": ["/path/to/Code-UnderStand/mcp_server/server.py", "stdio"],
       "env": {
         "PG_DSN": "postgresql://rag_user:password@localhost:5432/dw_code_rag",
         "EMBEDDING_API_URL": "http://localhost:11434/v1/embeddings",

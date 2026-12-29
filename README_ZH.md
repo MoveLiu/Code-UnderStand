@@ -1,4 +1,4 @@
-# DW Code RAG
+# Code-UnderStand
 
 <p align="center">
   <b>面向 Java Flink、离线 SQL 与 Nacos 配置的代码血缘解析、爆炸半径评估与多模型 RAG / MCP 引擎</b>
@@ -18,14 +18,14 @@
 
 ---
 
-## 为什么需要 DW Code RAG？
+## 为什么需要 Code-UnderStand？
 
 普通的文档 RAG 工具在数据工程代码库场景下很容易失效：
 - 按固定字数切块会把 **Java Flink DataStream** 算子（`ProcessFunction` / `AggregateFunction`）拦腰截断，丢失跨文件引用链（`Main → Operator → POJO → Constants`）。
 - 真实血缘往往分散在 **Nacos 线上配置**、**Kafka Topic**、**CDC 源表** 和 **离线 SQL DAG**（如 DolphinScheduler、Hologres `ATTACH PARTITION`）中。
 - 回答 *“这个指标怎么算的？线上阈值是多少？改了这张表会影响哪些下游？”* 需要把 **静态代码 + 多跳血缘 + 脱敏 Nacos 线上配置** 融为一体。
 
-**DW Code RAG** 通过确定性 AST/SQL 解析、Nacos 强脱敏配置融合、**PostgreSQL + `pgvector`** 单库混合检索、离线内置的 **Cytoscape + Dagre** 血缘与爆炸半径交互图以及标准 **MCP Server**，一站式打通数据工程代码智能理解与排查闭环。
+**Code-UnderStand** 通过确定性 AST/SQL 解析、Nacos 强脱敏配置融合、**PostgreSQL + `pgvector`** 单库混合检索、离线内置的 **Cytoscape + Dagre** 血缘与爆炸半径交互图以及标准 **MCP Server**，一站式打通数据工程代码智能理解与排查闭环。
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 ## 项目结构
 
 ```text
-dw-code-rag/
+Code-UnderStand/
 ├── Dockerfile                        # 多阶段构建（Maven 编译 JavaParser + Python/JRE 运行时）
 ├── docker-compose.yml                # 本地一键启动 PostgreSQL 16 + pgvector
 ├── docker-compose.prod.yml           # 生产容器编排
@@ -147,9 +147,9 @@ python mcp_server/http_api.py --host 0.0.0.0 --port 8091
 ```json
 {
   "mcpServers": {
-    "dw-code-rag": {
+    "Code-UnderStand": {
       "command": "python",
-      "args": ["/path/to/dw-code-rag/mcp_server/server.py", "stdio"],
+      "args": ["/path/to/Code-UnderStand/mcp_server/server.py", "stdio"],
       "env": {
         "PG_DSN": "postgresql://rag_user:password@localhost:5432/dw_code_rag",
         "EMBEDDING_API_URL": "http://localhost:11434/v1/embeddings",
