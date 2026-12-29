@@ -1,0 +1,1673 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DW Code RAG · Git 仓库同步与血缘管理台</title>
+  <script src="/vendor/cytoscape.min.js"></script>
+  <script src="/vendor/dagre.min.js"></script>
+  <script src="/vendor/cytoscape-dagre.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #162032;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 17px; }
+    .mode-pill {
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.4);
+    }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .tab-btn.active {
+      background: rgba(59, 130, 246, 0.18);
+      border-color: rgba(59, 130, 246, 0.5);
+      color: #fff;
+    }
+    main { max-width: 1360px; margin: 22px auto; padding: 0 24px 60px; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+    }
+    .card .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+    .card .val { font-size: 24px; font-weight: 700; }
+    .card .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .toolbar {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .toolbar-left, .toolbar-right { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input[type="text"], select {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="text"]:focus, select:focus { border-color: var(--primary); }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: 0.15s;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-success { background: var(--success); color: #fff; }
+    .btn-success:hover:not(:disabled) { background: #059669; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
+    .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,0.06); }
+    .btn-sm { padding: 4px 10px; font-size: 12px; }
+    .checkbox-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+    .table-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { background: var(--panel-2); color: var(--muted); font-weight: 600; white-space: nowrap; }
+    tr:hover td { background: rgba(255,255,255,0.025); }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .b-synced { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
+    .b-unsynced { background: rgba(148,163,184,0.15); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.3); }
+    .b-syncing { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
+    .b-flink { background: rgba(59,130,246,0.16); color: #60a5fa; }
+    .b-sql { background: rgba(168,85,247,0.18); color: #c084fc; }
+    .b-api { background: rgba(20,184,166,0.16); color: #2dd4bf; }
+    .b-other { background: rgba(148,163,184,0.14); color: #94a3b8; }
+    .tasks-box {
+      margin-top: 18px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+    }
+    .task-item {
+      border-top: 1px solid var(--border);
+      padding: 10px 0;
+      font-size: 13px;
+    }
+    .task-item:first-child { border-top: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      background: #0b1220;
+      border: 1px solid var(--primary);
+      color: #fff;
+      padding: 12px 18px;
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      display: none;
+      max-width: 460px;
+      z-index: 100;
+      font-size: 13px;
+    }
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.75);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 90;
+    }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 520px;
+      max-width: 92vw;
+      padding: 20px 22px;
+    }
+    .modal h3 { margin: 0 0 10px; font-size: 16px; color: #fca5a5; }
+    .modal p { margin: 6px 0; font-size: 13px; color: var(--muted); }
+    .modal .repo-list {
+      max-height: 160px;
+      overflow-y: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin: 12px 0;
+      font-size: 12px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+    .hidden { display: none !important; }
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 12px;
+      max-height: 360px;
+    }
+    .answer-card {
+      background: var(--panel);
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      border-radius: var(--radius);
+      padding: 18px 22px;
+      margin-bottom: 18px;
+    }
+    .answer-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+    }
+    .md-body { font-size: 14px; line-height: 1.75; color: #e2e8f0; }
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+      color: #93c5fd;
+      margin: 14px 0 8px;
+      line-height: 1.35;
+    }
+    .md-body h3 { font-size: 15px; }
+    .md-body ul, .md-body ol { padding-left: 22px; margin: 6px 0 12px; }
+    .md-body li { margin-bottom: 4px; }
+    .md-body code {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: #fde68a;
+    }
+    .md-body pre code {
+      display: block;
+      border: none;
+      background: transparent;
+      padding: 0;
+      color: #e2e8f0;
+    }
+    .md-body blockquote {
+      border-left: 3px solid var(--primary);
+      margin: 8px 0;
+      padding: 6px 12px;
+      background: rgba(59, 130, 246, 0.08);
+      color: #cbd5e1;
+      border-radius: 0 6px 6px 0;
+    }
+    .ref-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .ref-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .hop-group {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 10px;
+    }
+    .edge-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+      border-top: 1px dashed rgba(51, 65, 85, 0.7);
+      font-size: 13px;
+    }
+    .edge-row:first-of-type { border-top: none; }
+    .notice-banner {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .dag-shell {
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 12px;
+      align-items: stretch;
+    }
+    @media (max-width: 980px) {
+      .dag-shell { grid-template-columns: 1fr; }
+    }
+    .dag-canvas-wrap {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .dag-topbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .dag-legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
+    #lineageCyCanvas { width: 100%; height: 480px; }
+    .dag-drawer {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      font-size: 13px;
+      overflow-y: auto;
+      max-height: 525px;
+    }
+    .dag-drawer h4 { margin: 0 0 8px; color: #93c5fd; font-size: 14px; word-break: break-all; }
+    .kv-line { margin: 6px 0; font-size: 12px; color: #cbd5e1; word-break: break-all; }
+    .kv-line strong { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>DW Code RAG</span>
+      <span id="modePill" class="mode-pill">加载中...</span>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('repos')">Git 仓库同步与清理</button>
+      <button class="tab-btn" onclick="switchTab('search')">在线血缘与智能问答</button>
+      <button class="btn btn-ghost btn-sm" id="btnLlmSettings" onclick="openLlmModal()" style="margin-left:8px;">⚙ 模型配置</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- TAB 1: REPO SYNC & DELETE -->
+    <section id="tab-repos">
+      <div class="cards">
+        <div class="card">
+          <div class="label">可同步 Git 仓库总数</div>
+          <div class="val" id="statTotalRepos">-</div>
+          <div class="sub" id="statSyncRatio">已同步 - / 未同步 -</div>
+        </div>
+        <div class="card">
+          <div class="label">已入库作业 (rag_jobs)</div>
+          <div class="val" id="statJobs">-</div>
+          <div class="sub" id="statJobVecs">Job 向量：-</div>
+        </div>
+        <div class="card">
+          <div class="label">血缘与调用边 (rag_lineage_edges)</div>
+          <div class="val" id="statEdges">-</div>
+          <div class="sub">含数据血缘 + 代码调用链</div>
+        </div>
+        <div class="card">
+          <div class="label">代码切片 (rag_code_chunks)</div>
+          <div class="val" id="statChunks">-</div>
+          <div class="sub" id="statChunkVecs">切片向量：-</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input type="text" id="searchInput" placeholder="搜索仓库名..." oninput="renderTable()" style="width:220px;" />
+          <select id="statusFilter" onchange="renderTable()">
+            <option value="all">全部状态</option>
+            <option value="synced">已同步</option>
+            <option value="unsynced">未同步</option>
+            <option value="syncing">同步中</option>
+          </select>
+          <select id="kindFilter" onchange="renderTable()">
+            <option value="all">全部类型</option>
+            <option value="flink">Flink (Java)</option>
+            <option value="sql">离线 SQL</option>
+            <option value="api">API</option>
+            <option value="other">其他</option>
+          </select>
+          <button class="btn btn-ghost" onclick="loadRepos()">刷新列表</button>
+          <button class="btn btn-ghost" onclick="pullAllNacos()" title="从 Nacos 拉取全部项目的最新配置文件到本地缓存">拉取全量 Nacos</button>
+          <button class="btn btn-primary" onclick="openProjectModal()">+ 配置 GitLab 项目</button>
+        </div>
+        <div class="toolbar-right">
+          <input type="text" id="optBranch" value="develop" placeholder="分支(默认 develop)" title="更新项目时拉取的 Git 分支，不存在时自动回退默认分支" style="width:105px;" />
+          <label class="checkbox-label" title="同步/更新时自动从 Nacos 拉取最新配置并脱敏入库">
+            <input type="checkbox" id="optPullNacos" checked /> 拉取 Nacos
+          </label>
+          <label class="checkbox-label" title="同步/更新时调用 BGE-M3 为作业摘要生成 1024 维向量">
+            <input type="checkbox" id="optEmbedJobs" checked /> 摘要向量
+          </label>
+          <label class="checkbox-label" title="CPU 模式下较慢，建议仅单仓库勾选">
+            <input type="checkbox" id="optEmbedChunks" /> 切片向量
+          </label>
+          <button class="btn btn-success" id="btnBatchUpdate" onclick="updateSelected()" disabled title="从 GitLab 拉取最新代码并同步更新数据库内容">
+            更新选中 (<span id="selCount0">0</span>)
+          </button>
+          <button class="btn btn-primary" id="btnBatchSync" onclick="syncSelected()" disabled title="基于本地代码快照解析入库">
+            同步选中 (<span id="selCount1">0</span>)
+          </button>
+          <button class="btn btn-danger" id="btnBatchDelete" onclick="openDeleteModal(getSelectedRepos())" disabled>
+            删除清除 (<span id="selCount2">0</span>)
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:36px;"><input type="checkbox" id="checkAll" onchange="toggleSelectAll(this.checked)" /></th>
+              <th>Git 仓库名</th>
+              <th>类型</th>
+              <th>状态</th>
+              <th>Commit</th>
+              <th>Jobs</th>
+              <th>血缘/调用边</th>
+              <th>切片</th>
+              <th>向量 (Jobs/Chunks)</th>
+              <th>最后更新时间</th>
+              <th style="width:235px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="repoTableBody">
+            <tr><td colspan="11" style="text-align:center;color:var(--muted);padding:28px;">正在加载仓库列表...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="tasks-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong>最近同步任务记录</strong>
+          <button class="btn btn-ghost btn-sm" onclick="loadTasks()">刷新任务</button>
+        </div>
+        <div id="tasksList" style="color:var(--muted);font-size:13px;">暂无后台同步任务</div>
+      </div>
+    </section>
+
+    <!-- TAB 2: QUICK LINEAGE & AI QA -->
+    <section id="tab-search" class="hidden">
+      <div class="toolbar">
+        <div class="toolbar-left" style="width:100%;">
+          <input type="text" id="qLineageTarget" placeholder="输入表名 / Kafka Topic / Job ID（如 dws.order_day_data 或 ods-order-status）" style="flex:1;min-width:260px;" onkeydown="if(event.key==='Enter') runLineageQuery()" />
+          <select id="qLineageDir">
+            <option value="both">双向全链路 (both)</option>
+            <option value="upstream">查上游 (upstream)</option>
+            <option value="downstream">查下游 (downstream)</option>
+          </select>
+          <select id="qLineageHops" title="最大追踪跳数">
+            <option value="2">2 跳</option>
+            <option value="3" selected>3 跳</option>
+            <option value="4">4 跳</option>
+            <option value="5">5 跳</option>
+          </select>
+          <button class="btn btn-primary" id="btnLineageQuery" onclick="runLineageQuery()">查询血缘 DAG</button>
+        </div>
+      </div>
+      <div id="lineageResultBox" class="hidden" style="margin-bottom:22px;"></div>
+
+      <div class="toolbar">
+        <div class="toolbar-left" style="width:100%;">
+          <input type="text" id="qSearchText" placeholder="输入自然语言问题或指标/类名（如：逆变器休眠逻辑是怎么实现的？有哪些状态和阈值？）" style="flex:2;min-width:260px;" onkeydown="if(event.key==='Enter') runCodeSearch()" />
+          <input type="text" id="qSearchAsset" placeholder="可选：限定表/Topic（按血缘收窄）" style="flex:1;min-width:170px;" />
+          <select id="askModelSelect" title="选择本次解读使用的大模型（默认选中已配置的默认模型）" style="min-width:170px;">
+            <option value="">未配置模型</option>
+          </select>
+          <label class="checkbox-label" title="开启后调用选定的大模型生成中文结构化解读报告">
+            <input type="checkbox" id="optUseLlm" checked /> 大模型解读
+          </label>
+          <button class="btn btn-primary" id="btnCodeSearch" onclick="runCodeSearch()">AI 智能解析</button>
+        </div>
+      </div>
+      <div id="searchResultBox" class="hidden"></div>
+    </section>
+  </main>
+
+  <!-- MULTI-MODEL LLM & RERANK CONFIG MODAL -->
+  <div id="llmModal" class="modal-mask">
+    <div class="modal" style="width:680px;max-height:90vh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="color:#93c5fd;margin:0;">⚙ 多模型管理与 Rerank 配置</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeLlmModal()">关闭</button>
+      </div>
+      <p>可配置多个 OpenAI 兼容模型（DeepSeek / Qwen / Ollama / vLLM 等），指定 1 个为默认模型，问答时可随时切换使用。</p>
+
+      <div style="margin:12px 0;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:13px;">已配置模型列表 (<span id="llmModelCount">0</span>)</strong>
+          <button class="btn btn-ghost btn-sm" onclick="resetLlmForm()">+ 新增模型</button>
+        </div>
+        <div id="llmModelList" style="display:flex;flex-direction:column;gap:8px;max-height:190px;overflow-y:auto;"></div>
+      </div>
+
+      <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-top:10px;">
+        <div style="font-weight:600;font-size:13px;color:#93c5fd;margin-bottom:8px;" id="llmFormTitle">新增大模型配置</div>
+        <input type="hidden" id="llmEditId" value="" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <label style="font-size:12px;color:var(--muted);">展示名称（用于下拉框区分）
+            <input type="text" id="llmName" placeholder="如：DeepSeek-V3 / 内网 Qwen32B" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="font-size:12px;color:var(--muted);">模型标识 (model)
+            <input type="text" id="llmModel" placeholder="如：deepseek-chat / qwen2.5-coder:32b" style="width:100%;margin-top:4px;" />
+          </label>
+        </div>
+        <label style="display:block;font-size:12px;color:var(--muted);margin-top:8px;">API Base URL（OpenAI 兼容，如 http://10.x.x.x:8000/v1）
+          <input type="text" id="llmUrl" placeholder="http://.../v1" style="width:100%;margin-top:4px;" />
+        </label>
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-top:8px;">
+          <label style="font-size:12px;color:var(--muted);">API Key（无鉴权可留空）
+            <input type="password" id="llmKey" placeholder="编辑时留空表示保持原有密钥不变" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="font-size:12px;color:var(--muted);">Temperature
+            <input type="text" id="llmTemp" value="0.2" style="width:100%;margin-top:4px;" />
+          </label>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+          <label class="checkbox-label">
+            <input type="checkbox" id="llmIsDefault" /> 设为默认模型
+          </label>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-ghost btn-sm" onclick="resetLlmForm()">清空表单</button>
+            <button class="btn btn-primary btn-sm" onclick="saveLlmModel()">保存此模型</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-top:12px;">
+        <div style="font-weight:600;font-size:13px;color:var(--muted);margin-bottom:8px;">可选：Rerank 精排模型配置</div>
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;">
+          <label style="font-size:12px;color:var(--muted);">Rerank 接口地址（如 http://.../v1/rerank）
+            <input type="text" id="rerankUrl" placeholder="留空则使用 RRF 融合排序" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="font-size:12px;color:var(--muted);">Rerank 模型名
+            <input type="text" id="rerankModel" value="bge-reranker-v2-m3" style="width:100%;margin-top:4px;" />
+          </label>
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+          <button class="btn btn-ghost btn-sm" onclick="saveRerankConfig()">保存 Rerank 配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD / EDIT GITLAB PROJECT CONFIG MODAL -->
+  <div id="projectModal" class="modal-mask">
+    <div class="modal">
+      <h3 id="projectModalTitle" style="color:#93c5fd;">配置 GitLab 解析项目</h3>
+      <p>项目配置将持久化存储于数据库 <code>rag_git_projects</code> 表与项目内 <code>config/gitlab-projects.json</code>。</p>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
+        <label style="font-size:12px;color:var(--muted);">仓库名称 (repo_name)
+          <input type="text" id="pmRepoName" placeholder="例如：order-exec-flink" style="width:100%;margin-top:4px;" />
+        </label>
+        <label style="font-size:12px;color:var(--muted);">GitLab 仓库地址 (git_url)
+          <input type="text" id="pmGitUrl" placeholder="https://gitlab.example.com/data/realtime/order-exec-flink" style="width:100%;margin-top:4px;" />
+        </label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <label style="font-size:12px;color:var(--muted);">默认分支 (branch)
+            <input type="text" id="pmBranch" value="develop" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="font-size:12px;color:var(--muted);">项目类型 (repo_kind)
+            <select id="pmKind" style="width:100%;margin-top:4px;">
+              <option value="flink">Flink (Java)</option>
+              <option value="sql">离线 SQL</option>
+              <option value="api">API</option>
+              <option value="other">其他</option>
+            </select>
+          </label>
+        </div>
+        <label style="font-size:12px;color:var(--muted);">备注说明 (可选)
+          <input type="text" id="pmDesc" placeholder="该项目的业务用途简述" style="width:100%;margin-top:4px;" />
+        </label>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between;">
+        <button class="btn btn-danger btn-sm hidden" id="btnRemoveProjectCfg" onclick="removeProjectConfig()">移除项目配置并清除数据</button>
+        <div style="display:flex;gap:10px;margin-left:auto;">
+          <button class="btn btn-ghost" onclick="closeProjectModal()">取消</button>
+          <button class="btn btn-primary" id="btnSaveProjectCfg" onclick="saveProjectConfig()">保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DELETE CONFIRM MODAL -->
+  <div id="deleteModal" class="modal-mask">
+    <div class="modal">
+      <h3>确认删除同步项目并清除全部生成数据？</h3>
+      <p>以下项目的 <strong>PostgreSQL 数据（rag_jobs / rag_lineage_edges / rag_code_chunks）</strong> 与 <strong>本地解析 JSON 缓存</strong> 将被彻底清除：</p>
+      <div id="deleteRepoList" class="repo-list mono"></div>
+      <p style="color:#93c5fd;">安全提示：仅清除 RAG 生成的数据与索引，绝不会删除本地只读源码目录。</p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeDeleteModal()">取消</button>
+        <button class="btn btn-danger" id="btnConfirmDelete" onclick="confirmDelete()">确认删除并清除</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let allRepos = [];
+    let selectedRepos = new Set();
+    let pendingDeleteRepos = [];
+    let pollTimer = null;
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "#ef4444" : "#3b82f6";
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 4500);
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll(".tab-btn").forEach((b, i) => {
+        b.classList.toggle("active", (tab === "repos" && i === 0) || (tab === "search" && i === 1));
+      });
+      document.getElementById("tab-repos").classList.toggle("hidden", tab !== "repos");
+      document.getElementById("tab-search").classList.toggle("hidden", tab !== "search");
+    }
+
+    async function loadRepos() {
+      try {
+        const res = await fetch("/api/v1/repos");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "加载失败");
+        allRepos = data.repos || [];
+        document.getElementById("modePill").textContent = data.mode === "postgres" ? "PostgreSQL + pgvector" : "离线 JSON 模式";
+        const s = data.summary || {};
+        document.getElementById("statTotalRepos").textContent = s.total_repos ?? 0;
+        document.getElementById("statSyncRatio").textContent = `已同步 ${s.synced_repos ?? 0} / 未同步 ${s.unsynced_repos ?? 0}`;
+        document.getElementById("statJobs").textContent = s.total_jobs ?? 0;
+        document.getElementById("statJobVecs").textContent = `Job 向量：${s.embedded_jobs ?? 0} / ${s.total_jobs ?? 0}`;
+        document.getElementById("statEdges").textContent = s.total_edges ?? 0;
+        document.getElementById("statChunks").textContent = s.total_chunks ?? 0;
+        document.getElementById("statChunkVecs").textContent = `切片向量：${s.embedded_chunks ?? 0} / ${s.total_chunks ?? 0}`;
+        renderTable();
+      } catch (e) {
+        showToast("加载仓库失败: " + e.message, true);
+      }
+    }
+
+    function getFilteredRepos() {
+      const kw = document.getElementById("searchInput").value.trim().toLowerCase();
+      const st = document.getElementById("statusFilter").value;
+      const kd = document.getElementById("kindFilter").value;
+      return allRepos.filter(r => {
+        if (kw && !r.repo_name.toLowerCase().includes(kw)) return false;
+        if (st !== "all" && r.status !== st) return false;
+        if (kd !== "all" && r.repo_kind !== kd) return false;
+        return true;
+      });
+    }
+
+    function renderTable() {
+      const rows = getFilteredRepos();
+      const tbody = document.getElementById("repoTableBody");
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:24px;">无匹配仓库</td></tr>';
+        updateSelectionButtons();
+        return;
+      }
+      tbody.innerHTML = rows.map(r => {
+        const checked = selectedRepos.has(r.repo_name) ? "checked" : "";
+        const stBadge = r.status === "synced"
+          ? '<span class="badge b-synced">已同步</span>'
+          : r.status === "syncing"
+            ? '<span class="badge b-syncing">处理中...</span>'
+            : '<span class="badge b-unsynced">未同步</span>';
+        const kindBadge = `<span class="badge b-${r.repo_kind}">${r.repo_kind.toUpperCase()}</span>`;
+        const canDel = r.status === "synced";
+        const busy = r.status === "syncing";
+        return `
+          <tr>
+            <td><input type="checkbox" ${checked} onchange="toggleOne('${r.repo_name}', this.checked)" /></td>
+            <td>
+              <div class="mono" style="font-weight:600;">
+                ${r.repo_name}
+                ${r.has_nacos_config ? '<span class="badge b-synced" style="margin-left:6px;font-size:10px;">Nacos</span>' : ''}
+              </div>
+              ${r.git_url ? `<div class="mono" style="font-size:11px;color:var(--muted);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${r.git_url}">${r.git_url} (${r.branch || 'develop'})</div>` : ''}
+            </td>
+            <td>${kindBadge}</td>
+            <td>${stBadge}</td>
+            <td class="mono" style="color:#93c5fd;font-size:12px;">${r.commit_sha || "-"}</td>
+            <td>${r.job_count}</td>
+            <td>${r.edge_count}</td>
+            <td>${r.chunk_count}</td>
+            <td class="mono">${r.embedded_jobs} / ${r.embedded_chunks}</td>
+            <td class="mono" style="color:var(--muted);font-size:12px;">${r.updated_at || "-"}</td>
+            <td>
+              <button class="btn btn-success btn-sm" ${busy ? "disabled" : ""} onclick="updateRepos(['${r.repo_name}'])" title="拉取 GitLab 最新代码并同步更新数据库">
+                更新
+              </button>
+              <button class="btn btn-primary btn-sm" ${busy ? "disabled" : ""} onclick="syncRepos(['${r.repo_name}'])" title="使用本地代码快照重新解析入库">
+                ${r.status === "synced" ? "重同步" : "同步"}
+              </button>
+              <button class="btn btn-ghost btn-sm" onclick="openProjectModal('${r.repo_name}')" title="编辑 GitLab 地址与分支配置">
+                配置
+              </button>
+              <button class="btn btn-danger btn-sm" ${!canDel ? "disabled" : ""} onclick="openDeleteModal(['${r.repo_name}'])">
+                删除
+              </button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      updateSelectionButtons();
+    }
+
+    function toggleOne(name, checked) {
+      if (checked) selectedRepos.add(name);
+      else selectedRepos.delete(name);
+      updateSelectionButtons();
+    }
+
+    function toggleSelectAll(checked) {
+      for (const r of getFilteredRepos()) {
+        if (checked) selectedRepos.add(r.repo_name);
+        else selectedRepos.delete(r.repo_name);
+      }
+      renderTable();
+    }
+
+    function getSelectedRepos() {
+      return Array.from(selectedRepos);
+    }
+
+    function updateSelectionButtons() {
+      const cnt = selectedRepos.size;
+      document.getElementById("selCount0").textContent = cnt;
+      document.getElementById("selCount1").textContent = cnt;
+      document.getElementById("selCount2").textContent = cnt;
+      document.getElementById("btnBatchUpdate").disabled = cnt === 0;
+      document.getElementById("btnBatchSync").disabled = cnt === 0;
+      document.getElementById("btnBatchDelete").disabled = cnt === 0;
+    }
+
+    async function updateSelected() {
+      const list = getSelectedRepos();
+      if (!list.length) return;
+      await updateRepos(list);
+    }
+
+    async function updateRepos(repos) {
+      const branch = document.getElementById("optBranch").value.trim() || "develop";
+      const pullNacos = document.getElementById("optPullNacos").checked;
+      const embedJobs = document.getElementById("optEmbedJobs").checked;
+      const embedChunks = document.getElementById("optEmbedChunks").checked;
+      try {
+        const res = await fetch("/api/v1/repos/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repos, branch, pull_git: true, pull_nacos: pullNacos, embed_job_summaries: embedJobs, embed_chunks: embedChunks })
+        });
+        const task = await res.json();
+        if (!res.ok) throw new Error(task.error || "提交更新任务失败");
+        showToast(`已提交更新任务 #${task.task_id}（拉取 Git + Nacos 并更新数据库，共 ${repos.length} 个项目）`);
+        selectedRepos.clear();
+        document.getElementById("checkAll").checked = false;
+        await loadRepos();
+        await loadTasks();
+        startPolling();
+      } catch (e) {
+        showToast("更新提交失败: " + e.message, true);
+      }
+    }
+
+    async function pullAllNacos() {
+      try {
+        const res = await fetch("/api/v1/nacos/pull-all", { method: "POST" });
+        const task = await res.json();
+        if (!res.ok) throw new Error(task.error || "提交失败");
+        showToast(`已提交全量 Nacos 拉取任务 #${task.task_id}`);
+        await loadTasks();
+        startPolling();
+      } catch (e) {
+        showToast("拉取全量 Nacos 失败: " + e.message, true);
+      }
+    }
+
+    async function syncSelected() {
+      const list = getSelectedRepos();
+      if (!list.length) return;
+      await syncRepos(list);
+    }
+
+    async function syncRepos(repos) {
+      const pullNacos = document.getElementById("optPullNacos").checked;
+      const embedJobs = document.getElementById("optEmbedJobs").checked;
+      const embedChunks = document.getElementById("optEmbedChunks").checked;
+      try {
+        const res = await fetch("/api/v1/repos/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repos, pull_nacos: pullNacos, embed_job_summaries: embedJobs, embed_chunks: embedChunks })
+        });
+        const task = await res.json();
+        if (!res.ok) throw new Error(task.error || "提交同步任务失败");
+        showToast(`已提交同步任务 #${task.task_id}（共 ${repos.length} 个仓库）`);
+        selectedRepos.clear();
+        document.getElementById("checkAll").checked = false;
+        await loadRepos();
+        await loadTasks();
+        startPolling();
+      } catch (e) {
+        showToast("同步提交失败: " + e.message, true);
+      }
+    }
+
+    let editingRepoName = "";
+
+    function openProjectModal(repoName = "") {
+      editingRepoName = repoName || "";
+      const existing = allRepos.find(r => r.repo_name === editingRepoName);
+      document.getElementById("projectModalTitle").textContent = existing ? `编辑项目配置：${existing.repo_name}` : "新增需要解析的 GitLab 项目";
+      const nameInput = document.getElementById("pmRepoName");
+      nameInput.value = existing ? existing.repo_name : "";
+      nameInput.disabled = Boolean(existing);
+      document.getElementById("pmGitUrl").value = existing ? (existing.git_url || "") : "";
+      document.getElementById("pmBranch").value = existing ? (existing.branch || "develop") : "develop";
+      document.getElementById("pmKind").value = existing ? (existing.repo_kind || "flink") : "flink";
+      document.getElementById("pmDesc").value = existing ? (existing.description || "") : "";
+      document.getElementById("btnRemoveProjectCfg").classList.toggle("hidden", !existing);
+      document.getElementById("projectModal").style.display = "flex";
+    }
+
+    function closeProjectModal() {
+      document.getElementById("projectModal").style.display = "none";
+      editingRepoName = "";
+    }
+
+    async function saveProjectConfig() {
+      const repo_name = document.getElementById("pmRepoName").value.trim();
+      const git_url = document.getElementById("pmGitUrl").value.trim();
+      const branch = document.getElementById("pmBranch").value.trim() || "develop";
+      const repo_kind = document.getElementById("pmKind").value;
+      const description = document.getElementById("pmDesc").value.trim();
+      if (!repo_name || !git_url) {
+        showToast("请填写仓库名称和 GitLab 仓库地址", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/v1/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repo_name, git_url, branch, repo_kind, enabled: true, description })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "保存失败");
+        showToast(`已保存 GitLab 项目配置：${repo_name} (${branch})`);
+        closeProjectModal();
+        await loadRepos();
+      } catch (e) {
+        showToast("保存失败: " + e.message, true);
+      }
+    }
+
+    async function removeProjectConfig() {
+      if (!editingRepoName) return;
+      if (!confirm(`确定移除项目 [${editingRepoName}] 的配置并清除其全部同步数据吗？`)) return;
+      try {
+        const res = await fetch(`/api/v1/projects/${encodeURIComponent(editingRepoName)}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "移除失败");
+        showToast(`已移除项目配置并清除数据：${editingRepoName}`);
+        closeProjectModal();
+        await loadRepos();
+      } catch (e) {
+        showToast("移除失败: " + e.message, true);
+      }
+    }
+
+    function openDeleteModal(repos) {
+      if (!repos || !repos.length) return;
+      pendingDeleteRepos = repos;
+      document.getElementById("deleteRepoList").innerHTML = repos.map(r => `<div>• ${r}</div>`).join("");
+      document.getElementById("deleteModal").style.display = "flex";
+    }
+
+    function closeDeleteModal() {
+      document.getElementById("deleteModal").style.display = "none";
+      pendingDeleteRepos = [];
+    }
+
+    async function confirmDelete() {
+      if (!pendingDeleteRepos.length) return;
+      const btn = document.getElementById("btnConfirmDelete");
+      btn.disabled = true;
+      btn.textContent = "正在清除...";
+      try {
+        const res = await fetch("/api/v1/repos/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repos: pendingDeleteRepos })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "删除失败");
+        const t = data.totals || {};
+        showToast(`已清除 ${pendingDeleteRepos.length} 个项目：Jobs -${t.jobs_deleted}，血缘边 -${t.edges_deleted}，切片 -${t.chunks_deleted}，缓存文件 -${t.cache_files_deleted}`);
+        pendingDeleteRepos.forEach(r => selectedRepos.delete(r));
+        closeDeleteModal();
+        await loadRepos();
+      } catch (e) {
+        showToast("删除失败: " + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "确认删除并清除";
+      }
+    }
+
+    async function loadTasks() {
+      try {
+        const res = await fetch("/api/v1/tasks");
+        const data = await res.json();
+        const tasks = data.tasks || [];
+        const box = document.getElementById("tasksList");
+        if (!tasks.length) {
+          box.innerHTML = '<div style="color:var(--muted);">暂无后台同步任务</div>';
+          return false;
+        }
+        let hasRunning = false;
+        box.innerHTML = tasks.map(t => {
+          if (t.status === "running") hasRunning = true;
+          const p = t.progress || {};
+          const badge = t.status === "done"
+            ? '<span class="badge b-synced">已完成</span>'
+            : t.status === "running"
+              ? `<span class="badge b-syncing">进行中 ${p.done}/${p.total} (${p.current_repo || "..."})</span>`
+              : '<span class="badge b-unsynced">失败</span>';
+          const actionLabel = t.action === "update" ? "[更新 Git + Nacos + DB]" : (t.action === "nacos_pull" ? "[拉取全量 Nacos]" : "[本地同步]");
+          const detail = (t.results || []).map(r =>
+            r.status === "ok"
+              ? (r.nacos_summary ? `${r.repo}: ${r.nacos_summary}` : `${r.repo}${r.commit_sha ? " @" + r.commit_sha : ""}${r.nacos && r.nacos !== "skipped" ? " [Nacos:" + r.nacos + "]" : ""} (Jobs:${r.jobs ?? 0}, Chunks:${r.chunks ?? 0}, ${r.elapsed_s}s)`)
+              : `${r.repo} [失败: ${r.error}]`
+          ).join("；");
+          return `
+            <div class="task-item">
+              <div><strong class="mono">#${t.task_id}</strong> <span style="color:#93c5fd;margin-right:6px;">${actionLabel}</span> ${badge} <span style="color:var(--muted);margin-left:8px;">${t.created_at}</span></div>
+              <div style="color:var(--muted);margin-top:4px;">${detail || "等待执行..."}</div>
+            </div>
+          `;
+        }).join("");
+        return hasRunning;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        const running = await loadTasks();
+        await loadRepos();
+        if (!running) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }, 2500);
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function renderMarkdown(md) {
+      if (!md) return "";
+      const codeBlocks = [];
+      let text = String(md).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre><code class="lang-${escapeHtml(lang)}">${escapeHtml(code.trimEnd())}</code></pre>`);
+        return `@@CODEBLOCK_${idx}@@`;
+      });
+      text = escapeHtml(text);
+      text = text.replace(/^####\s+(.+)$/gm, "<h4>$1</h4>");
+      text = text.replace(/^###\s+(.+)$/gm, "<h3>$1</h3>");
+      text = text.replace(/^##\s+(.+)$/gm, "<h2>$1</h2>");
+      text = text.replace(/^#\s+(.+)$/gm, "<h1>$1</h1>");
+      text = text.replace(/^&gt;\s+(.+)$/gm, "<blockquote>$1</blockquote>");
+      text = text.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
+      text = text.replace(/^\s*[-*]\s+(.+)$/gm, "<li>$1</li>");
+      text = text.replace(/^\s*\d+\.\s+(.+)$/gm, "<li>$1</li>");
+      text = text.replace(/(<li>[\s\S]*?<\/li>)(?!(?:\s*<li>))/g, "$1</ul>");
+      text = text.replace(/(?<!<\/li>\s*)(<li>)/g, "<ul>$1");
+      text = text.replace(/\n{2,}/g, "<br/><br/>").replace(/\n/g, "<br/>");
+      codeBlocks.forEach((blk, idx) => {
+        text = text.replace(`@@CODEBLOCK_${idx}@@`, blk);
+      });
+      return text;
+    }
+
+    let cachedLlmModels = [];
+
+    function renderAskModelSelect(models, defaultId) {
+      const sel = document.getElementById("askModelSelect");
+      const prev = sel.value;
+      if (!models || !models.length) {
+        sel.innerHTML = '<option value="">未配置模型（请先配置）</option>';
+        return;
+      }
+      sel.innerHTML = models.map(m => {
+        const star = m.is_default ? "★ 默认 · " : "";
+        return `<option value="${escapeHtml(m.id)}">${escapeHtml(star + m.name)}</option>`;
+      }).join("");
+      if (prev && models.some(m => m.id === prev)) {
+        sel.value = prev;
+      } else if (defaultId) {
+        sel.value = defaultId;
+      }
+    }
+
+    function renderLlmModelList(models) {
+      document.getElementById("llmModelCount").textContent = models.length;
+      const box = document.getElementById("llmModelList");
+      if (!models.length) {
+        box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:10px;border:1px dashed var(--border);border-radius:8px;">尚未添加模型，请在下方表单添加第一个模型（自动设为默认）。</div>';
+        return;
+      }
+      box.innerHTML = models.map(m => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;background:var(--bg);border:1px solid ${m.is_default ? 'rgba(16,185,129,0.55)' : 'var(--border)'};border-radius:8px;">
+          <div style="min-width:0;">
+            <div>
+              <strong>${escapeHtml(m.name)}</strong>
+              <span class="mono" style="font-size:11px;color:var(--muted);margin-left:6px;">(${escapeHtml(m.model)})</span>
+              ${m.is_default ? '<span class="badge b-synced" style="margin-left:6px;">默认</span>' : ''}
+            </div>
+            <div class="mono" style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              ${escapeHtml(m.api_url)} ${m.api_key_masked ? '· Key:' + escapeHtml(m.api_key_masked) : ''}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            ${!m.is_default ? `<button class="btn btn-success btn-sm" onclick="setDefaultModel('${escapeHtml(m.id)}')">设为默认</button>` : ''}
+            <button class="btn btn-ghost btn-sm" onclick="editLlmModel('${escapeHtml(m.id)}')">编辑</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteLlmModel('${escapeHtml(m.id)}')">删除</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function loadLlmStatus() {
+      try {
+        const res = await fetch("/api/v1/llm-config");
+        const cfg = await res.json();
+        cachedLlmModels = cfg.models || [];
+        renderAskModelSelect(cachedLlmModels, cfg.default_model_id);
+        renderLlmModelList(cachedLlmModels);
+
+        const btn = document.getElementById("btnLlmSettings");
+        if (cfg.llm_configured) {
+          btn.textContent = `⚙ 默认模型: ${cfg.default_model_name} (共${cachedLlmModels.length}个)`;
+          btn.style.borderColor = "rgba(16,185,129,0.5)";
+          btn.style.color = "#34d399";
+        } else {
+          btn.textContent = "⚙ 配置大模型 (未配置)";
+          btn.style.borderColor = "rgba(245,158,11,0.5)";
+          btn.style.color = "#fbbf24";
+        }
+        document.getElementById("rerankUrl").value = cfg.rerank_api_url || "";
+        document.getElementById("rerankModel").value = cfg.rerank_model || "bge-reranker-v2-m3";
+      } catch (e) {}
+    }
+
+    function resetLlmForm() {
+      document.getElementById("llmFormTitle").textContent = "新增大模型配置";
+      document.getElementById("llmEditId").value = "";
+      document.getElementById("llmName").value = "";
+      document.getElementById("llmModel").value = "";
+      document.getElementById("llmUrl").value = "";
+      document.getElementById("llmKey").value = "";
+      document.getElementById("llmKey").placeholder = "无鉴权可留空";
+      document.getElementById("llmTemp").value = "0.2";
+      document.getElementById("llmIsDefault").checked = cachedLlmModels.length === 0;
+    }
+
+    function editLlmModel(id) {
+      const m = cachedLlmModels.find(x => x.id === id);
+      if (!m) return;
+      document.getElementById("llmFormTitle").textContent = `编辑模型：${m.name}`;
+      document.getElementById("llmEditId").value = m.id;
+      document.getElementById("llmName").value = m.name || "";
+      document.getElementById("llmModel").value = m.model || "";
+      document.getElementById("llmUrl").value = m.api_url || "";
+      document.getElementById("llmKey").value = "";
+      document.getElementById("llmKey").placeholder = m.api_key_masked ? `已配置 (${m.api_key_masked})，留空不变` : "无鉴权可留空";
+      document.getElementById("llmTemp").value = String(m.temperature ?? 0.2);
+      document.getElementById("llmIsDefault").checked = Boolean(m.is_default);
+    }
+
+    async function openLlmModal() {
+      await loadLlmStatus();
+      resetLlmForm();
+      document.getElementById("llmModal").style.display = "flex";
+    }
+
+    function closeLlmModal() {
+      document.getElementById("llmModal").style.display = "none";
+    }
+
+    async function saveLlmModel() {
+      const payload = {
+        id: document.getElementById("llmEditId").value.trim(),
+        name: document.getElementById("llmName").value.trim(),
+        model: document.getElementById("llmModel").value.trim(),
+        api_url: document.getElementById("llmUrl").value.trim(),
+        api_key: document.getElementById("llmKey").value.trim(),
+        temperature: parseFloat(document.getElementById("llmTemp").value || "0.2") || 0.2,
+        is_default: document.getElementById("llmIsDefault").checked
+      };
+      if (!payload.api_url || !payload.model) {
+        showToast("请填写 API Base URL 和模型标识 (model)", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/v1/llm-models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "保存失败");
+        showToast(`模型 [${payload.name || payload.model}] 已保存`);
+        await loadLlmStatus();
+        resetLlmForm();
+      } catch (e) {
+        showToast("保存失败: " + e.message, true);
+      }
+    }
+
+    async function setDefaultModel(id) {
+      try {
+        const res = await fetch(`/api/v1/llm-models/${encodeURIComponent(id)}/default`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "设置失败");
+        showToast("已切换默认模型");
+        await loadLlmStatus();
+      } catch (e) {
+        showToast("设置默认模型失败: " + e.message, true);
+      }
+    }
+
+    async function deleteLlmModel(id) {
+      if (!confirm("确定删除该模型配置吗？")) return;
+      try {
+        const res = await fetch(`/api/v1/llm-models/${encodeURIComponent(id)}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "删除失败");
+        showToast("已删除模型配置");
+        await loadLlmStatus();
+        resetLlmForm();
+      } catch (e) {
+        showToast("删除失败: " + e.message, true);
+      }
+    }
+
+    async function saveRerankConfig() {
+      const payload = {
+        rerank_api_url: document.getElementById("rerankUrl").value.trim(),
+        rerank_model: document.getElementById("rerankModel").value.trim() || "bge-reranker-v2-m3"
+      };
+      try {
+        const res = await fetch("/api/v1/llm-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "保存失败");
+        showToast("Rerank 配置已保存");
+        await loadLlmStatus();
+      } catch (e) {
+        showToast("保存失败: " + e.message, true);
+      }
+    }
+
+    let cyInstance = null;
+    let lastLineageData = null;
+    let lineageViewMode = "graph";
+
+    function switchLineageView(mode) {
+      lineageViewMode = mode;
+      if (lastLineageData) renderLineageResult(lastLineageData);
+    }
+
+    function fitLineageGraph() {
+      if (cyInstance) cyInstance.fit(undefined, 32);
+    }
+
+    function exportLineagePng() {
+      if (!cyInstance) return;
+      const png64 = cyInstance.png({ full: true, scale: 2, bg: "#0b1220" });
+      const a = document.createElement("a");
+      a.href = png64;
+      a.download = `lineage-${(lastLineageData?.target || "dag").replace(/[^a-zA-Z0-9._-]/g, "_")}.png`;
+      a.click();
+    }
+
+    function quickTraceFromNode(name, dir) {
+      document.getElementById("qLineageTarget").value = name;
+      document.getElementById("qLineageDir").value = dir;
+      runLineageQuery();
+    }
+
+    function quickAskAboutNode(name, isJob) {
+      document.getElementById("qSearchText").value = isJob
+        ? `请解读作业 ${name} 的核心计算逻辑、流控特征与关键业务阈值`
+        : `请分析 ${name} 的数据加工口径、来源与写入逻辑`;
+      document.getElementById("qSearchAsset").value = isJob ? "" : name;
+      document.getElementById("qSearchText").scrollIntoView({ behavior: "smooth", block: "center" });
+      runCodeSearch();
+    }
+
+    async function showNodeDetail(nodeData) {
+      const drawer = document.getElementById("dagDetailDrawer");
+      if (!drawer) return;
+      const isJob = nodeData.ntype === "job";
+      let html = `
+        <h4>${escapeHtml(nodeData.label)}</h4>
+        <div style="margin-bottom:10px;">
+          <span class="badge b-${isJob ? 'sql' : 'flink'}">${escapeHtml(nodeData.ntype)}</span>
+          ${nodeData.isFocus ? '<span class="badge b-synced" style="margin-left:6px;">当前查询焦点</span>' : ''}
+        </div>
+        <div class="kv-line"><strong>完整标识：</strong><span class="mono">${escapeHtml(nodeData.fullName)}</span></div>
+        <div class="kv-line"><strong>图中连接：</strong>上游入边 ${nodeData.inDeg} 条 ｜ 下游出边 ${nodeData.outDeg} 条</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 12px;">
+          <button class="btn btn-ghost btn-sm" onclick="quickTraceFromNode('${escapeHtml(nodeData.fullName)}', 'upstream')">查上游</button>
+          <button class="btn btn-ghost btn-sm" onclick="quickTraceFromNode('${escapeHtml(nodeData.fullName)}', 'downstream')">查下游</button>
+          <button class="btn btn-ghost btn-sm" onclick="quickTraceFromNode('${escapeHtml(nodeData.fullName)}', 'both')">双向展开</button>
+          <button class="btn btn-primary btn-sm" onclick="quickAskAboutNode('${escapeHtml(nodeData.fullName)}', ${isJob})">向 AI 提问</button>
+        </div>
+        <div id="drawerJobExtra" style="color:var(--muted);font-size:12px;">${isJob ? '正在加载作业画像与流控特征...' : '提示：双击图中任意节点可直接以其为中心重绘血缘图。'}</div>
+      `;
+      drawer.innerHTML = html;
+
+      if (isJob) {
+        try {
+          const res = await fetch("/api/v1/job-card", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_query: nodeData.fullName })
+          });
+          const data = await res.json();
+          const jc = (data.jobs || [])[0];
+          const extraEl = document.getElementById("drawerJobExtra");
+          if (!extraEl) return;
+          if (!jc) {
+            extraEl.textContent = "未查到该作业的详细画像。";
+            return;
+          }
+          const sf = jc.stream_features || {};
+          const srcs = (jc.sources || []).map(s => s.name).join(", ") || "-";
+          const sinks = (jc.sinks || []).map(s => s.name).join(", ") || "-";
+          extraEl.innerHTML = `
+            <hr style="border:none;border-top:1px solid var(--border);margin:10px 0;" />
+            <div class="kv-line"><strong>作业类型：</strong><span class="mono">${escapeHtml(jc.job_type)}</span></div>
+            <div class="kv-line"><strong>入口文件：</strong><span class="mono">${escapeHtml(jc.entry_file)}</span></div>
+            <div class="kv-line"><strong>业务摘要：</strong>${escapeHtml(jc.business_summary || "-")}</div>
+            <div class="kv-line"><strong>Sources：</strong><span class="mono">${escapeHtml(srcs)}</span></div>
+            <div class="kv-line"><strong>Sinks：</strong><span class="mono">${escapeHtml(sinks)}</span></div>
+            ${(sf.windows || []).length ? `<div class="kv-line"><strong>Windows：</strong><span class="mono">${escapeHtml(sf.windows.join("; "))}</span></div>` : ""}
+            ${(sf.state_ttls || []).length ? `<div class="kv-line"><strong>State TTL：</strong><span class="mono">${escapeHtml(sf.state_ttls.slice(0, 3).join("; "))}</span></div>` : ""}
+            ${(sf.side_outputs || []).length ? `<div class="kv-line"><strong>SideOutput：</strong><span class="mono">${escapeHtml(sf.side_outputs.slice(0, 3).join("; "))}</span></div>` : ""}
+          `;
+        } catch (e) {}
+      }
+    }
+
+    function renderLineageResult(data) {
+      const box = document.getElementById("lineageResultBox");
+      const edges = data.edges || [];
+      const dirLabel = data.direction === "both" ? "双向" : (data.direction === "upstream" ? "上游" : "下游");
+      if (!edges.length) {
+        box.innerHTML = `<div class="ref-card" style="color:var(--muted);">未查到 <code>${escapeHtml(data.target)}</code> 的${dirLabel}血缘记录。</div>`;
+        return;
+      }
+
+      const headerBar = `
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+          <strong>血缘拓扑：<code>${escapeHtml(data.target)}</code>（${dirLabel} ${data.max_hops} 跳，共 ${edges.length} 条边，涉及 ${data.related_jobs.length} 个作业）</strong>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sm ${lineageViewMode === 'graph' ? 'btn-primary' : 'btn-ghost'}" onclick="switchLineageView('graph')">交互式 DAG 图</button>
+            <button class="btn btn-sm ${lineageViewMode === 'list' ? 'btn-primary' : 'btn-ghost'}" onclick="switchLineageView('list')">分层列表</button>
+          </div>
+        </div>
+      `;
+
+      if (lineageViewMode === "list") {
+        const byHop = {};
+        edges.forEach(e => { (byHop[e.hop] = byHop[e.hop] || []).push(e); });
+        const hopsHtml = Object.keys(byHop).sort((a, b) => Number(a) - Number(b)).map(hop => {
+          const rows = byHop[hop].map(e => `
+            <div class="edge-row">
+              <span class="badge b-flink">${escapeHtml(e.src_type)}</span>
+              <span class="mono" style="font-weight:600;">${escapeHtml(e.src_name)}</span>
+              <span style="color:#60a5fa;">──▶</span>
+              <span class="badge b-sql">${escapeHtml(e.dst_type)}</span>
+              <span class="mono" style="font-weight:600;">${escapeHtml(e.dst_name)}</span>
+              <span class="badge b-unsynced" style="margin-left:auto;">${escapeHtml(e.confidence)}</span>
+            </div>
+          `).join("");
+          return `<div class="hop-group"><div style="font-weight:700;color:#93c5fd;margin-bottom:6px;">第 ${hop} 跳 (${byHop[hop].length} 条)</div>${rows}</div>`;
+        }).join("");
+        box.innerHTML = headerBar + hopsHtml;
+        return;
+      }
+
+      // Interactive Cytoscape + Dagre DAG View
+      box.innerHTML = `
+        ${headerBar}
+        <div class="dag-shell">
+          <div class="dag-canvas-wrap">
+            <div class="dag-topbar">
+              <div class="dag-legend">
+                <span><i class="legend-dot" style="background:#2563eb;"></i>Kafka Topic</span>
+                <span><i class="legend-dot" style="background:#d97706;"></i>PG CDC</span>
+                <span><i class="legend-dot" style="background:#7c3aed;"></i>Flink/SQL Job</span>
+                <span><i class="legend-dot" style="background:#059669;"></i>Table</span>
+                <span style="color:var(--muted);">（滚轮缩放｜单击看详情｜双击重绘）</span>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-ghost btn-sm" onclick="fitLineageGraph()">自适应居中</button>
+                <button class="btn btn-ghost btn-sm" onclick="exportLineagePng()">导出 PNG</button>
+              </div>
+            </div>
+            <div id="lineageCyCanvas"></div>
+          </div>
+          <div class="dag-drawer" id="dagDetailDrawer">
+            <h4>节点详情</h4>
+            <p style="color:var(--muted);font-size:12px;">点击左侧 DAG 图中的任意节点，可查看其完整血缘连接、作业流控特征（Window / StateTTL / SideOutput）或一键向 AI 提问。</p>
+          </div>
+        </div>
+      `;
+
+      const nodeMap = new Map();
+      const targetLow = (data.target || "").toLowerCase();
+      const addNode = (name, ntype) => {
+        const id = `${ntype}::${name}`;
+        if (!nodeMap.has(id)) {
+          const shortLabel = name.length > 34 ? name.slice(0, 32) + "…" : name;
+          nodeMap.set(id, {
+            data: {
+              id,
+              fullName: name,
+              label: shortLabel,
+              ntype,
+              isFocus: name.toLowerCase() === targetLow,
+            }
+          });
+        }
+        return id;
+      };
+
+      const cyElements = [];
+      const edgeDedup = new Set();
+      edges.forEach((e, idx) => {
+        const sId = addNode(e.src_name, e.src_type || "table");
+        const tId = addNode(e.dst_name, e.dst_type || "table");
+        const ek = `${sId}=>${tId}`;
+        if (!edgeDedup.has(ek)) {
+          edgeDedup.add(ek);
+          cyElements.push({
+            data: {
+              id: `e_${idx}`,
+              source: sId,
+              target: tId,
+              confidence: e.confidence || "explicit",
+            }
+          });
+        }
+      });
+      nodeMap.forEach(n => cyElements.unshift(n));
+
+      if (cyInstance) {
+        cyInstance.destroy();
+        cyInstance = null;
+      }
+
+      if (typeof cytoscape === "undefined") {
+        document.getElementById("lineageCyCanvas").innerHTML = '<div style="padding:24px;color:#fca5a5;">Cytoscape 库未加载，请切换到「分层列表」查看。</div>';
+        return;
+      }
+
+      if (typeof cytoscapeDagre !== "undefined") {
+        cytoscape.use(cytoscapeDagre);
+      }
+
+      cyInstance = cytoscape({
+        container: document.getElementById("lineageCyCanvas"),
+        elements: cyElements,
+        wheelSensitivity: 0.25,
+        layout: {
+          name: typeof cytoscapeDagre !== "undefined" ? "dagre" : "breadthfirst",
+          rankDir: "LR",
+          nodeSep: 36,
+          rankSep: 95,
+          edgeSep: 16,
+          padding: 28,
+        },
+        style: [
+          {
+            selector: "node",
+            style: {
+              "shape": "round-rectangle",
+              "width": "label",
+              "height": 34,
+              "padding": "10px",
+              "label": "data(label)",
+              "color": "#f8fafc",
+              "font-size": "11px",
+              "font-family": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+              "text-valign": "center",
+              "text-halign": "center",
+              "background-color": "#059669",
+              "border-width": 1.5,
+              "border-color": "#34d399",
+            }
+          },
+          { selector: 'node[ntype = "kafka_topic"]', style: { "background-color": "#1d4ed8", "border-color": "#60a5fa" } },
+          { selector: 'node[ntype = "pg_cdc"]', style: { "background-color": "#b45309", "border-color": "#fbbf24" } },
+          { selector: 'node[ntype = "job"]', style: { "background-color": "#6d28d9", "border-color": "#c084fc" } },
+          { selector: 'node[ntype = "table"]', style: { "background-color": "#047857", "border-color": "#34d399" } },
+          { selector: 'node[?isFocus]', style: { "border-width": 3, "border-color": "#facc15" } },
+          {
+            selector: "edge",
+            style: {
+              "width": 1.8,
+              "line-color": "#64748b",
+              "target-arrow-color": "#64748b",
+              "target-arrow-shape": "triangle",
+              "curve-style": "bezier",
+              "arrow-scale": 0.9,
+            }
+          },
+          {
+            selector: ".dimmed",
+            style: { "opacity": 0.22 }
+          },
+          {
+            selector: ".highlighted",
+            style: { "opacity": 1, "line-color": "#38bdf8", "target-arrow-color": "#38bdf8", "width": 2.6 }
+          }
+        ]
+      });
+
+      cyInstance.on("tap", "node", evt => {
+        const node = evt.target;
+        cyInstance.elements().addClass("dimmed").removeClass("highlighted");
+        const hood = node.closedNeighborhood();
+        hood.removeClass("dimmed").addClass("highlighted");
+        showNodeDetail({
+          ...node.data(),
+          inDeg: node.incomers("edge").length,
+          outDeg: node.outgoers("edge").length,
+        });
+      });
+
+      cyInstance.on("tap", evt => {
+        if (evt.target === cyInstance) {
+          cyInstance.elements().removeClass("dimmed").removeClass("highlighted");
+        }
+      });
+
+      cyInstance.on("dbltap", "node", evt => {
+        const name = evt.target.data("fullName");
+        if (name) quickTraceFromNode(name, document.getElementById("qLineageDir").value);
+      });
+
+      // Auto-select focus node detail on initial render
+      const focusNode = cyInstance.nodes("[?isFocus]").first();
+      if (focusNode && focusNode.length) {
+        showNodeDetail({
+          ...focusNode.data(),
+          inDeg: focusNode.incomers("edge").length,
+          outDeg: focusNode.outgoers("edge").length,
+        });
+      }
+    }
+
+    async function runLineageQuery() {
+      const target = document.getElementById("qLineageTarget").value.trim();
+      const direction = document.getElementById("qLineageDir").value;
+      const max_hops = parseInt(document.getElementById("qLineageHops").value || "3", 10);
+      if (!target) return;
+      const box = document.getElementById("lineageResultBox");
+      box.classList.remove("hidden");
+      box.innerHTML = '<div class="ref-card" style="color:var(--muted);">正在追踪血缘并构建交互式 DAG 图...</div>';
+      try {
+        const res = await fetch("/api/v1/lineage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target, direction, max_hops })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "血缘查询失败");
+        lastLineageData = data;
+        renderLineageResult(data);
+      } catch (e) {
+        box.innerHTML = `<div class="ref-card" style="color:#fca5a5;">血缘查询出错：${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function runCodeSearch() {
+      const query = document.getElementById("qSearchText").value.trim();
+      const target_asset = document.getElementById("qSearchAsset").value.trim();
+      const use_llm = document.getElementById("optUseLlm").checked;
+      const model_id = document.getElementById("askModelSelect").value;
+      if (!query) return;
+      const btn = document.getElementById("btnCodeSearch");
+      const box = document.getElementById("searchResultBox");
+      btn.disabled = true;
+      btn.textContent = use_llm ? "检索并生成解读中..." : "检索中...";
+      box.classList.remove("hidden");
+      box.innerHTML = '<div class="answer-card" style="color:var(--muted);">正在执行双路混合检索（关键词 + pgvector BGE-M3）并整理结果，请稍候...</div>';
+      try {
+        const res = await fetch("/api/v1/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, target_asset, top_k: 5, use_llm, model_id })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "查询失败");
+
+        let html = "";
+        const llm = data.llm || {};
+        if (llm.llm_used && llm.answer_markdown) {
+          html += `
+            <div class="answer-card">
+              <div class="answer-header">
+                <strong style="color:#93c5fd;font-size:15px;">🤖 AI 结构化解读报告</strong>
+                <span class="badge b-synced">模型：${escapeHtml(llm.model_name || llm.model)}</span>
+              </div>
+              <div class="md-body">${renderMarkdown(llm.answer_markdown)}</div>
+            </div>
+          `;
+        } else if (llm.notice) {
+          html += `
+            <div class="notice-banner">
+              <span>💡 ${escapeHtml(llm.notice)}</span>
+              <button class="btn btn-primary btn-sm" onclick="openLlmModal()">立即配置大模型</button>
+            </div>
+          `;
+        }
+
+        const cards = data.job_cards || [];
+        if (cards.length) {
+          html += `<div style="margin-bottom:14px;"><strong style="font-size:13px;color:var(--muted);">涉及作业画像与流控特征 (${cards.length})</strong>`;
+          html += cards.map(jc => {
+            const sf = jc.stream_features || {};
+            const srcs = (jc.sources || []).slice(0, 5).map(s => s.name).join(", ") || "-";
+            const sinks = (jc.sinks || []).slice(0, 5).map(s => s.name).join(", ") || "-";
+            return `
+              <div class="ref-card" style="margin-top:8px;">
+                <div class="ref-head">
+                  <strong class="mono">${escapeHtml(jc.job_id)}</strong>
+                  <span class="badge b-flink">${escapeHtml(jc.job_type)}</span>
+                </div>
+                <div style="font-size:13px;color:#cbd5e1;margin:6px 0;">${escapeHtml(jc.business_summary || "")}</div>
+                <div style="font-size:12px;color:var(--muted);">
+                  <div><strong>Sources:</strong> <span class="mono">${escapeHtml(srcs)}</span></div>
+                  <div><strong>Sinks:</strong> <span class="mono">${escapeHtml(sinks)}</span></div>
+                </div>
+              </div>
+            `;
+          }).join("") + `</div>`;
+        }
+
+        const hits = data.results || [];
+        html += `<div style="margin-bottom:8px;"><strong style="font-size:13px;color:var(--muted);">召回的代码依据 (${hits.length} 条)</strong></div>`;
+        if (!hits.length) {
+          html += '<div class="ref-card" style="color:var(--muted);">未召回匹配的代码片段，可尝试更换关键词或先查血缘。</div>';
+        } else {
+          html += hits.map((ch, idx) => {
+            const linkHtml = (ch.source_link || "").startsWith("http")
+              ? `<a href="${escapeHtml(ch.source_link)}" target="_blank" style="color:#60a5fa;text-decoration:none;font-size:12px;">打开 GitLab 源码 ↗</a>`
+              : `<span class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(ch.file_path)}#L${ch.start_line}-${ch.end_line}</span>`;
+            const preview = (ch.code_text || "").slice(0, 2500);
+            return `
+              <div class="ref-card">
+                <div class="ref-head">
+                  <div>
+                    <span class="badge b-synced" style="margin-right:6px;">#${idx + 1}</span>
+                    <strong class="mono">${escapeHtml(ch.symbol)}</strong>
+                    <span class="badge b-other" style="margin-left:6px;">${escapeHtml(ch.chunk_type)}</span>
+                  </div>
+                  <div style="display:flex;gap:10px;align-items:center;">
+                    <span class="mono" style="font-size:12px;color:var(--muted);">score: ${ch.rerank_score ?? ch.score ?? "-"}</span>
+                    ${linkHtml}
+                  </div>
+                </div>
+                <div style="font-size:12.5px;color:#cbd5e1;margin:6px 0;">
+                  <span style="color:var(--muted);">所属作业：</span><code class="mono">${escapeHtml(ch.job_id)}</code>
+                  ${ch.business_summary ? ` ｜ ${escapeHtml(ch.business_summary)}` : ""}
+                </div>
+                <details style="margin-top:6px;">
+                  <summary style="cursor:pointer;font-size:12px;color:#93c5fd;">展开查看源码片段 (${ch.end_line - ch.start_line + 1} 行)</summary>
+                  <pre style="margin-top:8px;"><code>${escapeHtml(preview)}</code></pre>
+                </details>
+              </div>
+            `;
+          }).join("");
+        }
+
+        const extra = data.related_1hop_chunks || [];
+        if (extra.length) {
+          html += `<div style="margin:14px 0 8px;"><strong style="font-size:13px;color:var(--muted);">1-Hop 关联数据结构 / 常量 (${extra.length} 条)</strong></div>`;
+          html += extra.map(ch => `
+            <div class="ref-card">
+              <div class="ref-head">
+                <div>
+                  <strong class="mono">${escapeHtml(ch.symbol)}</strong>
+                  <span class="badge b-api" style="margin-left:6px;">${escapeHtml(ch.chunk_type)}</span>
+                </div>
+                <span style="font-size:12px;color:var(--muted);">关联自：${escapeHtml(ch.expanded_from || "")}</span>
+              </div>
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:12px;color:#93c5fd;">展开查看关联类源码</summary>
+                <pre style="margin-top:8px;"><code>${escapeHtml((ch.code_text || "").slice(0, 1800))}</code></pre>
+              </details>
+            </div>
+          `).join("");
+        }
+
+        box.innerHTML = html;
+      } catch (e) {
+        box.innerHTML = `<div class="ref-card" style="color:#fca5a5;">查询出错：${escapeHtml(e.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "AI 智能解析";
+      }
+    }
+
+    loadRepos();
+    loadTasks();
+    loadLlmStatus();
+  </script>
+</body>
+</html>

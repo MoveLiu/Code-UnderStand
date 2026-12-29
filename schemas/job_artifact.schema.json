@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DWCodeRagJobArtifact",
+  "description": "Unified intermediate artifact schema produced by JavaParser (Flink) and SQLGlot (Offline SQL).",
+  "type": "object",
+  "required": ["job_id", "job_type", "repo_name", "entry_file", "lineage", "chunks"],
+  "properties": {
+    "job_id": { "type": "string" },
+    "job_type": {
+      "type": "string",
+      "enum": ["flink_datastream", "flink_table_sql", "offline_sql_dag"]
+    },
+    "repo_name": { "type": "string" },
+    "entry_file": { "type": "string" },
+    "commit_sha": { "type": "string" },
+    "dag_description": { "type": "string" },
+    "business_summary": { "type": "string" },
+    "lineage": {
+      "type": "object",
+      "required": ["sources", "sinks"],
+      "properties": {
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type", "name"],
+            "properties": {
+              "type": { "type": "string" },
+              "name": { "type": "string" },
+              "confidence": { "type": "string" },
+              "config_key": { "type": "string" }
+            }
+          }
+        },
+        "sinks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type", "name"],
+            "properties": {
+              "type": { "type": "string" },
+              "name": { "type": "string" },
+              "confidence": { "type": "string" },
+              "config_key": { "type": "string" }
+            }
+          }
+        },
+        "internal_edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "src_type": { "type": "string" },
+              "src_name": { "type": "string" },
+              "dst_type": { "type": "string" },
+              "dst_name": { "type": "string" },
+              "task_name": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "stream_features": {
+      "type": "object",
+      "properties": {
+        "operators": { "type": "array", "items": { "type": "object" } },
+        "windows": { "type": "array", "items": { "type": "string" } },
+        "watermarks": { "type": "array", "items": { "type": "string" } },
+        "state_ttls": { "type": "array", "items": { "type": "string" } },
+        "side_outputs": { "type": "array", "items": { "type": "string" } },
+        "broadcast_states": { "type": "array", "items": { "type": "string" } },
+        "checkpoint": { "type": "object" }
+      }
+    },
+    "chunks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["chunk_id", "chunk_type", "file_path", "symbol", "code_text"],
+        "properties": {
+          "chunk_id": { "type": "string" },
+          "chunk_type": { "type": "string" },
+          "file_path": { "type": "string" },
+          "symbol": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "calls": { "type": "array", "items": { "type": "string" } },
+          "business_summary": { "type": "string" },
+          "code_text": { "type": "string" },
+          "metadata": { "type": "object" }
+        }
+      }
+    },
+    "metadata": { "type": "object" }
+  }
+}

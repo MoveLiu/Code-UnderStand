@@ -1,0 +1,14 @@
+# Secrets & local runtime configs
+.env
+config/llm-settings.json
+config/gitlab-projects.json
+
+# Local pulled repositories, caches, logs & build artifacts
+data/
+output/
+*.log
+__pycache__/
+*.pyc
+parsers/java-flink-parser/target/
+.DS_Store
+Thumbs.db

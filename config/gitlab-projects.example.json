@@ -1,0 +1,20 @@
+{
+  "projects": [
+    {
+      "repo_name": "order-status-exec-flink",
+      "git_url": "https://gitlab.example.com/data/realtime/order-status-exec-flink",
+      "branch": "develop",
+      "repo_kind": "flink",
+      "enabled": true,
+      "description": "Example Java DataStream Flink realtime job"
+    },
+    {
+      "repo_name": "dw-offline-sql-scripts",
+      "git_url": "https://gitlab.example.com/data/offline/dw-offline-sql-scripts",
+      "branch": "main",
+      "repo_kind": "sql",
+      "enabled": true,
+      "description": "Example DolphinScheduler offline SQL DAG scripts"
+    }
+  ]
+}

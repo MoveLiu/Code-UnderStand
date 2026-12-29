@@ -1,0 +1,80 @@
+# DW Code RAG 解析规则配置（适用于 Java Flink 实时计算与离线 SQL 项目）
+
+dw_assets:
+  repos_root: "./data/repos"
+  config_root: "./data/configs"
+  deep_wiki_root: "./data/wiki"
+  lineage_cache_file: "./data/lineage_cache.json"
+
+# 黑名单：过滤废弃仓库，防止污染检索与血缘
+exclude_repo_prefixes:
+  - "DELETE-"
+  - "."
+
+# SQL 解析配置
+sql:
+  default_dialect: "postgres"   # Hologres / PostgreSQL 方言
+  ignore_tmp_schemas:
+    - "tmp"
+    - "pg_temp"
+  dolphin_header_prefix: "----"
+
+# Java DataStream Flink 解析规则
+flink:
+  # 入口类识别特征
+  entry_indicators:
+    - "StreamExecutionEnvironment"
+    - "StreamTableEnvironment"
+
+  # Source 构造器/方法识别
+  source_constructors:
+    - class: "FlinkKafkaConsumer"
+      type: "kafka_topic"
+      arg_index: 0
+    - class: "KafkaSource"
+      type: "kafka_topic"
+      method: "setTopics"
+    - class: "PostgreSQLSource"
+      type: "pg_cdc"
+      method: "tableList"
+    - class: "MySqlSource"
+      type: "mysql_cdc"
+      method: "tableList"
+
+  # Sink 构造器/方法识别
+  sink_constructors:
+    - class: "FlinkKafkaProducer"
+      type: "kafka_topic"
+      arg_index: 0
+    - class: "KafkaSink"
+      type: "kafka_topic"
+      method: "setTopic"
+    - class: "HologresSink"
+      type: "hologres_table"
+    - class: "JdbcSink"
+      type: "jdbc_table"
+
+  # Nacos .properties 键名模式（辅助血缘补全与占位符还原）
+  nacos_key_patterns:
+    kafka_source_keys:
+      - "^kafka\\.topic\\..*"
+      - "^kafka\\..*\\.topic$"
+      - "^kafka\\.consumer\\..*topic.*"
+      - "^kafka\\..*\\.data$"
+    kafka_sink_keys:
+      - "^kafka\\.producer\\..*\\.topic$"
+      - "^kafka\\.sink\\..*topic.*"
+    hologres_sink_keys:
+      - "^holo\\..*table.*$"
+    pg_cdc_table_keys:
+      - "^pg\\.cdc\\..*tableList$"
+    pg_cdc_db_keys:
+      - "^pg\\.cdc\\.database$"
+
+  # 流控高危特征关键词（用于打标排查点）
+  stream_feature_methods:
+    windows: ["window", "countWindow", "timeWindow", "windowAll"]
+    watermarks: ["assignTimestampsAndWatermarks", "WatermarkStrategy"]
+    state_ttls: ["StateTtlConfig", "enableTimeToLive"]
+    side_outputs: ["getSideOutput", "OutputTag"]
+    broadcast_states: ["broadcast", "MapStateDescriptor"]

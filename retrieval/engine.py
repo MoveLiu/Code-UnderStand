@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""
+Hybrid Search + Rerank + 1-Hop Code Expansion Retrieval Engine.
+Supports:
+  1. Live PostgreSQL + pgvector mode (when PG_DSN is provided):
+     - Recursive CTE multi-hop lineage
+     - Full-text (tsvector) + pgvector cosine similarity fused via RRF
+     - Optional Reranker API (BGE-Reranker-v2-m3 / Qwen3-Reranker)
+     - 1-Hop POJO/Config code expansion
+  2. Offline JSON fallback mode (when PG_DSN is empty):
+     - In-memory multi-hop lineage + CamelCase/Chinese-aware BM25 + 1-Hop expansion
+     - Seamless zero-config local verification before PostgreSQL is provisioned.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from collections import Counter, defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+import requests
+
+TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
+CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def tokenize(text: str) -> list[str]:
+    """Tokenize mixed Chinese + Java CamelCase + SQL snake_case identifiers."""
+    if not text:
+        return []
+    raw_tokens = TOKEN_RE.findall(text)
+    out: list[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        out.append(low)
+        # Split snake_case and CamelCase into sub-tokens while keeping original token
+        if "_" in tok:
+            for part in tok.split("_"):
+                if part:
+                    out.append(part.lower())
+        camel_parts = CAMEL_SPLIT_RE.split(tok)
+        if len(camel_parts) > 1:
+            for part in camel_parts:
+                if part:
+                    out.append(part.lower())
+    # Add Chinese 2-grams for better Chinese phrase matching without jieba
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", text)
+    for run in cjk_runs:
+        for i in range(len(run) - 1):
+            out.append(run[i : i + 2])
+    return out
+
+
+def call_embedding_api(text: str, api_url: str, api_key: str, model: str, timeout: int = 8) -> list[float] | None:
+    if not api_url:
+        return None
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    resp = requests.post(
+        api_url,
+        headers=headers,
+        json={"model": model, "input": [text]},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()["data"][0]["embedding"]
+
+
+def call_rerank_api(
+    query: str,
+    candidates: list[dict[str, Any]],
+    api_url: str,
+    api_key: str,
+    model: str,
+    top_n: int,
+) -> list[dict[str, Any]]:
+    """Call OpenAI/Cohere/Xinference/vLLM compatible /v1/rerank endpoint."""
+    if not api_url or not candidates:
+        return candidates[:top_n]
+    docs = [
+        f"{c.get('symbol', '')} | {c.get('business_summary', '')}\n{c.get('code_text', '')[:2500]}"
+        for c in candidates
+    ]
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    resp = requests.post(
+        api_url,
+        headers=headers,
+        json={
+            "model": model,
+            "query": query,
+            "documents": docs,
+            "top_n": min(top_n, len(docs)),
+        },
+        timeout=45,
+    )
+    resp.raise_for_status()
+    results = resp.json().get("results", [])
+    reranked: list[dict[str, Any]] = []
+    for item in results:
+        idx = item["index"]
+        if 0 <= idx < len(candidates):
+            c = dict(candidates[idx])
+            c["rerank_score"] = round(float(item.get("relevance_score", 0.0)), 4)
+            reranked.append(c)
+    return reranked
+
+
+def build_gitlab_link(repo_name: str, file_path: str, start_line: int, end_line: int) -> str:
+    base = os.getenv("GITLAB_BASE_URL", "").rstrip("/")
+    group = os.getenv("GITLAB_GROUP", "").strip("/")
+    branch = os.getenv("GITLAB_DEFAULT_BRANCH", "develop")
+    if not base:
+        return f"{repo_name}/{file_path}#L{start_line}-L{end_line}"
+    prefix = f"{base}/{group}/{repo_name}" if group else f"{base}/{repo_name}"
+    return f"{prefix}/-/blob/{branch}/{file_path}#L{start_line}-{end_line}"
+
+
+class CodeRagEngine:
+    def __init__(
+        self,
+        pg_dsn: str = "",
+        artifacts_path: str = "",
+        embedding_url: str = "",
+        embedding_key: str = "",
+        embedding_model: str = "BAAI/bge-m3",
+        rerank_url: str = "",
+        rerank_key: str = "",
+        rerank_model: str = "BAAI/bge-reranker-v2-m3",
+    ) -> None:
+        self.pg_dsn = pg_dsn or os.getenv("PG_DSN", "")
+        self.embedding_url = embedding_url or os.getenv("EMBEDDING_API_URL", "")
+        self.embedding_key = embedding_key or os.getenv("EMBEDDING_API_KEY", "")
+        self.embedding_model = embedding_model or os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+        self.rerank_url = rerank_url or os.getenv("RERANK_API_URL", "")
+        self.rerank_key = rerank_key or os.getenv("RERANK_API_KEY", "")
+        self.rerank_model = rerank_model or os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+
+        default_art = Path(__file__).resolve().parents[1] / "output" / "sample_artifacts.json"
+        self.artifacts_path = Path(artifacts_path or os.getenv("ARTIFACTS_PATH", str(default_art)))
+        self.mode = "postgres" if self.pg_dsn else "json_fallback"
+
+        # Offline JSON in-memory index
+        self._artifacts: list[dict[str, Any]] = []
+        self._jobs_by_id: dict[str, dict[str, Any]] = {}
+        self._chunks: list[dict[str, Any]] = []
+        self._chunks_by_job: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._upstream_adj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._downstream_adj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._chunk_tf: list[Counter[str]] = []
+        self._df: Counter[str] = Counter()
+        self._avg_dl: float = 1.0
+
+        if self.mode == "json_fallback":
+            self._load_json_index()
+
+    def _load_json_index(self) -> None:
+        if not self.artifacts_path.is_file():
+            return
+        self._artifacts = json.loads(self.artifacts_path.read_text(encoding="utf-8"))
+        total_len = 0
+        for art in self._artifacts:
+            jid = art["job_id"]
+            self._jobs_by_id[jid] = art
+            lin = art.get("lineage", {})
+            for s in lin.get("sources", []):
+                edge = {
+                    "src_type": s["type"],
+                    "src_name": s["name"],
+                    "dst_type": "job",
+                    "dst_name": jid,
+                    "job_id": jid,
+                    "confidence": s.get("confidence", "explicit"),
+                }
+                self._downstream_adj[s["name"].lower()].append(edge)
+                self._upstream_adj[jid.lower()].append(edge)
+            for t in lin.get("sinks", []):
+                edge = {
+                    "src_type": "job",
+                    "src_name": jid,
+                    "dst_type": t["type"],
+                    "dst_name": t["name"],
+                    "job_id": jid,
+                    "confidence": t.get("confidence", "explicit"),
+                }
+                self._downstream_adj[jid.lower()].append(edge)
+                self._upstream_adj[t["name"].lower()].append(edge)
+
+            for ch in art.get("chunks", []):
+                rec = dict(ch)
+                rec["job_id"] = jid
+                rec["repo_name"] = art["repo_name"]
+                rec["job_type"] = art["job_type"]
+                self._chunks.append(rec)
+                self._chunks_by_job[jid].append(rec)
+
+                # Weight symbol & summary higher by repeating
+                index_text = (
+                    f"{rec.get('symbol', '')} {rec.get('symbol', '')} "
+                    f"{rec.get('business_summary', '')} {rec.get('business_summary', '')} "
+                    f"{rec.get('file_path', '')} {rec.get('code_text', '')}"
+                )
+                toks = tokenize(index_text)
+                tf = Counter(toks)
+                self._chunk_tf.append(tf)
+                total_len += len(toks)
+                for term in tf.keys():
+                    self._df[term] += 1
+
+        if self._chunks:
+            self._avg_dl = max(1.0, total_len / len(self._chunks))
+
+    # ------------------------------------------------------------------
+    # 1. Multi-hop Lineage Query
+    # ------------------------------------------------------------------
+    def query_lineage(
+        self, target: str, direction: str = "upstream", max_hops: int = 4
+    ) -> dict[str, Any]:
+        if self.mode == "postgres":
+            return self._query_lineage_pg(target, direction, max_hops)
+        return self._query_lineage_json(target, direction, max_hops)
+
+    def _query_lineage_json(
+        self, target: str, direction: str, max_hops: int
+    ) -> dict[str, Any]:
+        adj = self._upstream_adj if direction == "upstream" else self._downstream_adj
+        q = deque([(target.lower(), 0)])
+        visited = {target.lower()}
+        edges_out: list[dict[str, Any]] = []
+        related_jobs: set[str] = set()
+
+        while q:
+            curr, depth = q.popleft()
+            if depth >= max_hops:
+                continue
+            for edge in adj.get(curr, []):
+                nxt = edge["src_name"] if direction == "upstream" else edge["dst_name"]
+                edges_out.append({**edge, "hop": depth + 1})
+                if edge.get("job_id"):
+                    related_jobs.add(edge["job_id"])
+                if nxt.lower() not in visited:
+                    visited.add(nxt.lower())
+                    q.append((nxt.lower(), depth + 1))
+
+        return {
+            "mode": self.mode,
+            "target": target,
+            "direction": direction,
+            "max_hops": max_hops,
+            "edge_count": len(edges_out),
+            "related_jobs": sorted(related_jobs),
+            "edges": edges_out,
+        }
+
+    def _query_lineage_pg(
+        self, target: str, direction: str, max_hops: int
+    ) -> dict[str, Any]:
+        import psycopg
+
+        if direction == "upstream":
+            sql = """
+            WITH RECURSIVE trace AS (
+                SELECT src_type, src_name, dst_type, dst_name, job_id, confidence, 1 AS hop
+                FROM rag_lineage_edges
+                WHERE edge_type = 'data_lineage' AND lower(dst_name) = lower(%s)
+                UNION ALL
+                SELECT e.src_type, e.src_name, e.dst_type, e.dst_name, e.job_id, e.confidence, t.hop + 1
+                FROM rag_lineage_edges e
+                JOIN trace t ON lower(e.dst_name) = lower(t.src_name)
+                WHERE e.edge_type = 'data_lineage' AND t.hop < %s
+            )
+            SELECT DISTINCT hop, src_type, src_name, dst_type, dst_name, job_id, confidence
+            FROM trace ORDER BY hop, src_name;
+            """
+        else:
+            sql = """
+            WITH RECURSIVE trace AS (
+                SELECT src_type, src_name, dst_type, dst_name, job_id, confidence, 1 AS hop
+                FROM rag_lineage_edges
+                WHERE edge_type = 'data_lineage' AND lower(src_name) = lower(%s)
+                UNION ALL
+                SELECT e.src_type, e.src_name, e.dst_type, e.dst_name, e.job_id, e.confidence, t.hop + 1
+                FROM rag_lineage_edges e
+                JOIN trace t ON lower(e.src_name) = lower(t.dst_name)
+                WHERE e.edge_type = 'data_lineage' AND t.hop < %s
+            )
+            SELECT DISTINCT hop, src_type, src_name, dst_type, dst_name, job_id, confidence
+            FROM trace ORDER BY hop, dst_name;
+            """
+
+        edges_out: list[dict[str, Any]] = []
+        related_jobs: set[str] = set()
+        with psycopg.connect(self.pg_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (target, max_hops))
+                for hop, st, sn, dt, dn, jid, conf in cur.fetchall():
+                    edges_out.append(
+                        {
+                            "hop": hop,
+                            "src_type": st,
+                            "src_name": sn,
+                            "dst_type": dt,
+                            "dst_name": dn,
+                            "job_id": jid,
+                            "confidence": conf,
+                        }
+                    )
+                    if jid:
+                        related_jobs.add(jid)
+
+        return {
+            "mode": self.mode,
+            "target": target,
+            "direction": direction,
+            "max_hops": max_hops,
+            "edge_count": len(edges_out),
+            "related_jobs": sorted(related_jobs),
+            "edges": edges_out,
+        }
+
+    # ------------------------------------------------------------------
+    # 2. Job Card Query
+    # ------------------------------------------------------------------
+    def get_job_card(self, job_query: str) -> dict[str, Any]:
+        if self.mode == "postgres":
+            import psycopg
+
+            with psycopg.connect(self.pg_dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT job_id, job_type, repo_name, entry_file, dag_description,
+                               business_summary, stream_features, sources, sinks, metadata
+                        FROM rag_jobs
+                        WHERE lower(job_id) = lower(%s)
+                           OR lower(repo_name) = lower(%s)
+                           OR lower(job_id) LIKE lower(%s)
+                        LIMIT 5
+                        """,
+                        (job_query, job_query, f"%{job_query}%"),
+                    )
+                    rows = cur.fetchall()
+            cards = [
+                {
+                    "job_id": r[0],
+                    "job_type": r[1],
+                    "repo_name": r[2],
+                    "entry_file": r[3],
+                    "dag_description": r[4],
+                    "business_summary": r[5],
+                    "stream_features": r[6],
+                    "sources": r[7],
+                    "sinks": r[8],
+                    "metadata": r[9],
+                }
+                for r in rows
+            ]
+            return {"mode": self.mode, "query": job_query, "count": len(cards), "jobs": cards}
+
+        q_low = job_query.lower()
+        matches = []
+        for art in self._artifacts:
+            if (
+                q_low == art["job_id"].lower()
+                or q_low == art["repo_name"].lower()
+                or q_low in art["job_id"].lower()
+            ):
+                matches.append(
+                    {
+                        "job_id": art["job_id"],
+                        "job_type": art["job_type"],
+                        "repo_name": art["repo_name"],
+                        "entry_file": art["entry_file"],
+                        "dag_description": art.get("dag_description", ""),
+                        "business_summary": art.get("business_summary", ""),
+                        "stream_features": art.get("stream_features", {}),
+                        "sources": art.get("lineage", {}).get("sources", []),
+                        "sinks": art.get("lineage", {}).get("sinks", []),
+                        "metadata": art.get("metadata", {}),
+                    }
+                )
+        return {"mode": self.mode, "query": job_query, "count": len(matches), "jobs": matches[:5]}
+
+    # ------------------------------------------------------------------
+    # 3. Hybrid Search + Rerank + 1-Hop Code Expansion
+    # ------------------------------------------------------------------
+    def search_code_and_logic(
+        self,
+        query: str,
+        target_asset: str = "",
+        job_id: str = "",
+        top_k: int = 8,
+        expand_1hop: bool = True,
+    ) -> dict[str, Any]:
+        # Step A: Narrow candidate jobs via lineage if target_asset is provided
+        scoped_jobs: list[str] = []
+        if job_id:
+            scoped_jobs = [job_id]
+        elif target_asset:
+            up = self.query_lineage(target_asset, direction="upstream", max_hops=3)
+            down = self.query_lineage(target_asset, direction="downstream", max_hops=2)
+            scoped_jobs = sorted(set(up["related_jobs"]) | set(down["related_jobs"]))
+
+        # Step B: Coarse retrieval (Hybrid RRF in PG, or BM25 in JSON mode)
+        if self.mode == "postgres":
+            candidates = self._coarse_search_pg(query, scoped_jobs, limit=40)
+        else:
+            candidates = self._coarse_search_json(query, scoped_jobs, limit=40)
+
+        # Step C: Optional Reranker (BGE-Reranker-v2-m3 / Qwen3-Reranker)
+        reranked_used = bool(self.rerank_url and candidates)
+        if reranked_used:
+            final_chunks = call_rerank_api(
+                query=query,
+                candidates=candidates,
+                api_url=self.rerank_url,
+                api_key=self.rerank_key,
+                model=self.rerank_model,
+                top_n=top_k,
+            )
+        else:
+            final_chunks = candidates[:top_k]
+
+        # Attach clickable GitLab source links
+        for ch in final_chunks:
+            ch["source_link"] = build_gitlab_link(
+                ch["repo_name"], ch["file_path"], ch.get("start_line", 1), ch.get("end_line", 1)
+            )
+
+        # Step D: 1-Hop Code Expansion (POJO / DTO / Config referenced by top operator chunks)
+        expanded_1hop: list[dict[str, Any]] = []
+        if expand_1hop and final_chunks:
+            expanded_1hop = self._expand_1hop(final_chunks[:3], max_extra=3)
+            for ch in expanded_1hop:
+                ch["source_link"] = build_gitlab_link(
+                    ch["repo_name"], ch["file_path"], ch.get("start_line", 1), ch.get("end_line", 1)
+                )
+
+        return {
+            "mode": self.mode,
+            "query": query,
+            "scoped_jobs": scoped_jobs,
+            "reranker_used": reranked_used,
+            "result_count": len(final_chunks),
+            "results": final_chunks,
+            "related_1hop_chunks": expanded_1hop,
+        }
+
+    def _coarse_search_json(
+        self, query: str, scoped_jobs: list[str], limit: int
+    ) -> list[dict[str, Any]]:
+        q_tokens = tokenize(query)
+        n_docs = max(1, len(self._chunks))
+        k1, b = 1.5, 0.75
+        scoped_set = {j.lower() for j in scoped_jobs}
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for idx, ch in enumerate(self._chunks):
+            if scoped_set and ch["job_id"].lower() not in scoped_set:
+                continue
+            tf = self._chunk_tf[idx]
+            dl = sum(tf.values()) or 1
+            score = 0.0
+            for qt in q_tokens:
+                freq = tf.get(qt, 0)
+                if freq <= 0:
+                    continue
+                df = self._df.get(qt, 1)
+                idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+                score += idf * (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * dl / self._avg_dl))
+            if score > 0 or scoped_set:
+                item = dict(ch)
+                item["score"] = round(score, 4)
+                scored.append((score, item))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored[:limit]]
+
+    def _coarse_search_pg(
+        self, query: str, scoped_jobs: list[str], limit: int
+    ) -> list[dict[str, Any]]:
+        import psycopg
+
+        where_job = "AND job_id = ANY(%s)" if scoped_jobs else ""
+        q_vec = None
+        if self.embedding_url:
+            try:
+                vec = call_embedding_api(
+                    query, self.embedding_url, self.embedding_key, self.embedding_model, timeout=8
+                )
+                if vec:
+                    q_vec = "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+            except Exception:
+                # Graceful degradation: if BGE-M3 is busy/timed out, continue with PG keyword search
+                q_vec = None
+
+        fts_ranks: dict[str, int] = {}
+        vec_ranks: dict[str, int] = {}
+        rows_by_id: dict[str, dict[str, Any]] = {}
+
+        # Extract meaningful search keywords (English/code identifiers + Chinese 2-grams)
+        raw_toks = tokenize(query)
+        # Keep distinct informative tokens (length >= 2), cap to top 20
+        keywords: list[str] = []
+        seen_kw: set[str] = set()
+        for t in raw_toks:
+            if len(t) >= 2 and t not in seen_kw:
+                seen_kw.add(t)
+                keywords.append(t)
+            if len(keywords) >= 20:
+                break
+        if not keywords and query.strip():
+            keywords = [query.strip().lower()]
+
+        with psycopg.connect(self.pg_dsn) as conn:
+            with conn.cursor() as cur:
+                # 1) Multi-keyword ILIKE + ts_rank scoring (works natively for Chinese + Java CamelCase + SQL)
+                patterns = [f"%{kw}%" for kw in keywords]
+                kw_sql = f"""
+                WITH kw AS (SELECT unnest(%s::text[]) AS pat)
+                SELECT c.chunk_id, c.job_id, c.repo_name, c.chunk_type, c.file_path, c.symbol,
+                       c.start_line, c.end_line, c.calls, c.business_summary, c.code_text, c.metadata,
+                       (
+                           SELECT count(*)::float
+                           FROM kw
+                           WHERE (c.symbol || ' ' || c.business_summary || ' ' || c.file_path || ' ' || left(c.code_text, 6000)) ILIKE kw.pat
+                       )
+                       + 2.0 * (
+                           SELECT count(*)::float
+                           FROM kw
+                           WHERE (c.symbol || ' ' || c.business_summary) ILIKE kw.pat
+                       ) AS kw_score
+                FROM rag_code_chunks c
+                WHERE 1=1
+                {where_job}
+                ORDER BY kw_score DESC, length(c.code_text) ASC
+                LIMIT %s
+                """
+                params: list[Any] = [patterns]
+                if scoped_jobs:
+                    params.append(scoped_jobs)
+                params.append(limit)
+                cur.execute(kw_sql, params)
+                for rank_idx, r in enumerate(cur.fetchall(), start=1):
+                    if float(r[12] or 0.0) <= 0 and not scoped_jobs:
+                        continue
+                    cid = r[0]
+                    fts_ranks[cid] = rank_idx
+                    ch = self._row_to_chunk(r)
+                    ch["kw_score"] = round(float(r[12] or 0.0), 4)
+                    rows_by_id[cid] = ch
+
+                # 2) Vector cosine similarity (if embedding configured)
+                if q_vec:
+                    vec_sql = f"""
+                    SELECT chunk_id, job_id, repo_name, chunk_type, file_path, symbol,
+                           start_line, end_line, calls, business_summary, code_text, metadata,
+                           1 - (embedding <=> %s::vector) AS vec_score
+                    FROM rag_code_chunks
+                    WHERE embedding IS NOT NULL
+                    {where_job}
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s
+                    """
+                    v_params: list[Any] = [q_vec]
+                    if scoped_jobs:
+                        v_params.append(scoped_jobs)
+                    v_params.extend([q_vec, limit])
+                    cur.execute(vec_sql, v_params)
+                    for rank_idx, r in enumerate(cur.fetchall(), start=1):
+                        cid = r[0]
+                        vec_ranks[cid] = rank_idx
+                        rows_by_id.setdefault(cid, self._row_to_chunk(r))
+
+        # RRF Fusion (k = 60)
+        k = 60
+        fused: list[tuple[float, dict[str, Any]]] = []
+        for cid, ch in rows_by_id.items():
+            rrf = 0.0
+            if cid in fts_ranks:
+                rrf += 1.0 / (k + fts_ranks[cid])
+            if cid in vec_ranks:
+                rrf += 1.0 / (k + vec_ranks[cid])
+            ch["score"] = round(rrf, 6)
+            fused.append((rrf, ch))
+
+        fused.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in fused[:limit]]
+
+    def _expand_1hop(
+        self, top_chunks: list[dict[str, Any]], max_extra: int = 3
+    ) -> list[dict[str, Any]]:
+        seen_ids = {c["chunk_id"] for c in top_chunks}
+        extra: list[dict[str, Any]] = []
+
+        if self.mode == "json_fallback":
+            for ch in top_chunks:
+                jid = ch["job_id"]
+                calls = set(ch.get("calls", []))
+                if not calls:
+                    continue
+                for sibling in self._chunks_by_job.get(jid, []):
+                    if sibling["chunk_id"] in seen_ids:
+                        continue
+                    sname = sibling.get("metadata", {}).get("simple_name", "")
+                    if sname in calls or sibling["symbol"] in calls:
+                        seen_ids.add(sibling["chunk_id"])
+                        item = dict(sibling)
+                        item["expanded_from"] = ch["symbol"]
+                        extra.append(item)
+                        if len(extra) >= max_extra:
+                            return extra
+            return extra
+
+        import psycopg
+
+        with psycopg.connect(self.pg_dsn) as conn:
+            with conn.cursor() as cur:
+                for ch in top_chunks:
+                    calls = ch.get("calls", [])
+                    if not calls:
+                        continue
+                    cur.execute(
+                        """
+                        SELECT chunk_id, job_id, repo_name, chunk_type, file_path, symbol,
+                               start_line, end_line, calls, business_summary, code_text, metadata, 0.0
+                        FROM rag_code_chunks
+                        WHERE job_id = %s
+                          AND (metadata->>'simple_name' = ANY(%s) OR symbol = ANY(%s))
+                        LIMIT %s
+                        """,
+                        (ch["job_id"], calls, calls, max_extra),
+                    )
+                    for r in cur.fetchall():
+                        item = self._row_to_chunk(r)
+                        if item["chunk_id"] not in seen_ids:
+                            seen_ids.add(item["chunk_id"])
+                            item["expanded_from"] = ch["symbol"]
+                            extra.append(item)
+                            if len(extra) >= max_extra:
+                                return extra
+        return extra
+
+    @staticmethod
+    def _row_to_chunk(r: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "chunk_id": r[0],
+            "job_id": r[1],
+            "repo_name": r[2],
+            "chunk_type": r[3],
+            "file_path": r[4],
+            "symbol": r[5],
+            "start_line": r[6],
+            "end_line": r[7],
+            "calls": r[8] or [],
+            "business_summary": r[9] or "",
+            "code_text": r[10] or "",
+            "metadata": r[11] or {},
+        }

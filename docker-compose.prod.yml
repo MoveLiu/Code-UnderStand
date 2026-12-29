@@ -1,0 +1,22 @@
+services:
+  dw-code-rag:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dw-code-rag:latest
+    container_name: dw-code-rag
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8091:8091"
+    volumes:
+      - ./data:/data
+      - ./data/output:/app/output
+      - ./config/gitlab-projects.json:/app/config/gitlab-projects.json
+    environment:
+      - DW_REPOS_ROOT=/data/repos
+      - DW_CONFIG_ROOT=/data/configs
+      - DW_GITLAB_CONFIG=/data/user-config/gitlab_url.json
+      - DW_NACOS_CONFIG=/data/user-config/nacos.json
+      - DW_LLM_CONFIG=/app/output/llm-settings.json

@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""
+Multi-Model LLM Configuration Manager & RAG Answer Synthesizer.
+Supports multiple OpenAI-compatible models (DeepSeek, Qwen, Ollama, vLLM, OpenAI),
+with one default model and per-query model selection.
+Persists settings into config/llm-settings.json (or DW_LLM_CONFIG) with API key masking.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+LLM_CONFIG_FILE = Path(os.getenv("DW_LLM_CONFIG", str(ROOT / "config" / "llm-settings.json")))
+
+SYSTEM_PROMPT = """你是一名资深大数据与 Flink/数仓架构师，专门帮助研发和数据分析师快速读懂 Java Flink (DataStream/Table API) 与离线 SQL 代码、梳理指标口径和排查数据异常。
+
+请严格基于提供的【召回代码切片】【作业画像与流控特征】【关联血缘】回答用户问题，输出结构清晰、符合人类阅读习惯的中文 Markdown 报告：
+
+1. **核心结论**：先用 1~3 句话直接回答用户的问题。
+2. **核心实现逻辑**：按执行顺序分点拆解关键代码逻辑（说明过滤条件、状态/TTL、窗口、阈值、聚合公式等），避免大段贴原始代码。
+3. **涉及作业与数据流向**：列出涉及的 Flink 作业或 SQL DAG，以及关键上下游 Topic / 表（如有）。
+4. **关键代码出处**：列出最核心的类名/SQL 块、文件路径与行号，方便人工一键复核。
+
+严格约束：
+- 只能基于提供的代码与元数据作答，严禁编造代码中未出现的字段、阈值或表名。
+- 如果召回的代码不足以完全回答问题，请明确指出已确认的部分和仍需补充查看的类/表。"""
+
+
+def mask_secret(secret: str) -> str:
+    if not secret:
+        return ""
+    if len(secret) <= 6:
+        return "***"
+    return secret[:3] + "***" + secret[-3:]
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip().lower()).strip("-")
+    return slug[:40] or f"model-{uuid.uuid4().hex[:6]}"
+
+
+def _save_raw(data: dict[str, Any]) -> None:
+    LLM_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LLM_CONFIG_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(LLM_CONFIG_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _ensure_single_default(models: list[dict[str, Any]], preferred_id: str = "") -> str:
+    if not models:
+        return ""
+    default_id = preferred_id
+    if not default_id or not any(m["id"] == default_id for m in models):
+        existing = [m["id"] for m in models if m.get("is_default")]
+        default_id = existing[0] if existing else models[0]["id"]
+    for m in models:
+        m["is_default"] = (m["id"] == default_id)
+    return default_id
+
+
+def _load_raw_store() -> dict[str, Any]:
+    store: dict[str, Any] = {
+        "models": [],
+        "default_model_id": "",
+        "rerank_api_url": os.getenv("RERANK_API_URL", ""),
+        "rerank_api_key": os.getenv("RERANK_API_KEY", ""),
+        "rerank_model": os.getenv("RERANK_MODEL", "bge-reranker-v2-m3"),
+    }
+
+    if LLM_CONFIG_FILE.is_file():
+        try:
+            saved = json.loads(LLM_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved.get("models"), list):
+                store["models"] = saved["models"]
+                store["default_model_id"] = saved.get("default_model_id", "")
+            elif saved.get("llm_api_url") and saved.get("llm_model"):
+                # Auto-migrate legacy single-model format
+                mid = _slugify(saved["llm_model"])
+                store["models"] = [
+                    {
+                        "id": mid,
+                        "name": saved["llm_model"],
+                        "api_url": saved["llm_api_url"],
+                        "model": saved["llm_model"],
+                        "api_key": saved.get("llm_api_key", ""),
+                        "temperature": float(saved.get("temperature", 0.2)),
+                        "is_default": True,
+                    }
+                ]
+                store["default_model_id"] = mid
+
+            for rk in ("rerank_api_url", "rerank_api_key", "rerank_model"):
+                if saved.get(rk) is not None and saved.get(rk) != "":
+                    store[rk] = saved[rk]
+        except Exception:
+            pass
+
+    # Fallback to env var single model if store has no models yet
+    if not store["models"] and os.getenv("LLM_API_URL") and os.getenv("LLM_MODEL"):
+        env_model = os.getenv("LLM_MODEL", "")
+        mid = _slugify(env_model)
+        store["models"] = [
+            {
+                "id": mid,
+                "name": env_model,
+                "api_url": os.getenv("LLM_API_URL", ""),
+                "model": env_model,
+                "api_key": os.getenv("LLM_API_KEY", ""),
+                "temperature": float(os.getenv("LLM_TEMPERATURE", "0.2")),
+                "is_default": True,
+            }
+        ]
+        store["default_model_id"] = mid
+
+    store["default_model_id"] = _ensure_single_default(store["models"], store.get("default_model_id", ""))
+    return store
+
+
+def load_llm_settings(masked: bool = False) -> dict[str, Any]:
+    store = _load_raw_store()
+    if not masked:
+        return store
+
+    masked_models = []
+    default_name = ""
+    for m in store["models"]:
+        if m.get("is_default"):
+            default_name = m.get("name") or m.get("model", "")
+        masked_models.append(
+            {
+                "id": m["id"],
+                "name": m.get("name") or m.get("model", ""),
+                "api_url": m.get("api_url", ""),
+                "model": m.get("model", ""),
+                "api_key_masked": mask_secret(str(m.get("api_key", ""))),
+                "temperature": float(m.get("temperature", 0.2)),
+                "is_default": bool(m.get("is_default", False)),
+            }
+        )
+
+    return {
+        "llm_configured": len(masked_models) > 0,
+        "default_model_id": store["default_model_id"],
+        "default_model_name": default_name,
+        "llm_model": default_name,
+        "models": masked_models,
+        "rerank_api_url": store.get("rerank_api_url", ""),
+        "rerank_api_key_masked": mask_secret(str(store.get("rerank_api_key", ""))),
+        "rerank_model": store.get("rerank_model", "bge-reranker-v2-m3"),
+    }
+
+
+def upsert_llm_model(payload: dict[str, Any]) -> dict[str, Any]:
+    store = _load_raw_store()
+    api_url = str(payload.get("api_url", "")).strip()
+    model = str(payload.get("model", "")).strip()
+    name = str(payload.get("name", "")).strip() or model
+    if not api_url or not model:
+        raise ValueError("api_url and model are required")
+
+    req_id = str(payload.get("id", "")).strip()
+    api_key = str(payload.get("api_key", "")).strip()
+    temperature = float(payload.get("temperature", 0.2))
+    is_default = bool(payload.get("is_default", False))
+
+    models: list[dict[str, Any]] = store["models"]
+    target = next((m for m in models if req_id and m["id"] == req_id), None)
+
+    if target is not None:
+        target["name"] = name
+        target["api_url"] = api_url
+        target["model"] = model
+        target["temperature"] = temperature
+        if api_key and "***" not in api_key:
+            target["api_key"] = api_key
+        mid = target["id"]
+    else:
+        mid = req_id or _slugify(name)
+        existing_ids = {m["id"] for m in models}
+        if mid in existing_ids:
+            mid = f"{mid}-{uuid.uuid4().hex[:4]}"
+        models.append(
+            {
+                "id": mid,
+                "name": name,
+                "api_url": api_url,
+                "model": model,
+                "api_key": "" if "***" in api_key else api_key,
+                "temperature": temperature,
+                "is_default": is_default,
+            }
+        )
+
+    preferred = mid if (is_default or len(models) == 1) else store.get("default_model_id", "")
+    store["default_model_id"] = _ensure_single_default(models, preferred)
+    _save_raw(store)
+    return load_llm_settings(masked=True)
+
+
+def set_default_llm_model(model_id: str) -> dict[str, Any]:
+    store = _load_raw_store()
+    if not any(m["id"] == model_id for m in store["models"]):
+        raise ValueError(f"Model not found: {model_id}")
+    store["default_model_id"] = _ensure_single_default(store["models"], model_id)
+    _save_raw(store)
+    return load_llm_settings(masked=True)
+
+
+def delete_llm_model(model_id: str) -> dict[str, Any]:
+    store = _load_raw_store()
+    before = len(store["models"])
+    store["models"] = [m for m in store["models"] if m["id"] != model_id]
+    if len(store["models"]) == before:
+        raise ValueError(f"Model not found: {model_id}")
+    preferred = "" if store.get("default_model_id") == model_id else store.get("default_model_id", "")
+    store["default_model_id"] = _ensure_single_default(store["models"], preferred)
+    _save_raw(store)
+    return load_llm_settings(masked=True)
+
+
+def save_llm_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    """Save Rerank settings (and optionally upsert a model if legacy single-model fields are sent)."""
+    store = _load_raw_store()
+    for key in ("rerank_api_url", "rerank_api_key", "rerank_model"):
+        if key in patch:
+            val = patch[key]
+            if key == "rerank_api_key" and (val == "" or "***" in str(val)):
+                continue
+            store[key] = val
+    _save_raw(store)
+
+    if patch.get("llm_api_url") and patch.get("llm_model"):
+        return upsert_llm_model(
+            {
+                "name": patch.get("name") or patch["llm_model"],
+                "api_url": patch["llm_api_url"],
+                "model": patch["llm_model"],
+                "api_key": patch.get("llm_api_key", ""),
+                "temperature": patch.get("temperature", 0.2),
+                "is_default": True,
+            }
+        )
+    return load_llm_settings(masked=True)
+
+
+def _normalize_chat_url(base_or_full: str) -> str:
+    url = base_or_full.strip().rstrip("/")
+    if not url:
+        return ""
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1"):
+        return url + "/chat/completions"
+    return url + "/v1/chat/completions"
+
+
+def build_rag_context(search_res: dict[str, Any], job_cards: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+
+    if job_cards:
+        parts.append("## 涉及作业画像与流控特征")
+        for jc in job_cards[:4]:
+            sf = jc.get("stream_features") or {}
+            srcs = [s["name"] for s in (jc.get("sources") or [])[:10]]
+            sinks = [s["name"] for s in (jc.get("sinks") or [])[:10]]
+            parts.append(
+                f"- 作业 `{jc['job_id']}` ({jc['job_type']}): {jc.get('business_summary', '')}\n"
+                f"  - Sources: {', '.join(srcs) or '-'}\n"
+                f"  - Sinks: {', '.join(sinks) or '-'}\n"
+                f"  - 流控特征: windows={sf.get('windows', [])}, watermarks={sf.get('watermarks', [])}, "
+                f"state_ttls={sf.get('state_ttls', [])[:3]}, side_outputs={sf.get('side_outputs', [])[:3]}"
+            )
+
+    parts.append("\n## 召回的核心代码切片")
+    for idx, ch in enumerate(search_res.get("results", []), start=1):
+        code = (ch.get("code_text") or "")[:8000]
+        parts.append(
+            f"### [{idx}] {ch['symbol']} ({ch['chunk_type']})\n"
+            f"- 所属作业: `{ch['job_id']}`\n"
+            f"- 文件路径: `{ch['file_path']}` (L{ch.get('start_line', 1)}-L{ch.get('end_line', 1)})\n"
+            f"- 摘要: {ch.get('business_summary', '')}\n"
+            f"```\n{code}\n```"
+        )
+
+    extra = search_res.get("related_1hop_chunks", [])
+    if extra:
+        parts.append("\n## 1-Hop 关联数据结构 / 常量类")
+        for idx, ch in enumerate(extra[:3], start=1):
+            code = (ch.get("code_text") or "")[:1400]
+            parts.append(
+                f"### [关联 {idx}] {ch['symbol']} (由 {ch.get('expanded_from', '')} 引用)\n"
+                f"- 文件路径: `{ch['file_path']}`\n"
+                f"```\n{code}\n```"
+            )
+
+    return "\n\n".join(parts)
+
+
+def synthesize_answer(
+    query: str,
+    search_res: dict[str, Any],
+    job_cards: list[dict[str, Any]],
+    model_id: str = "",
+) -> dict[str, Any]:
+    store = _load_raw_store()
+    models = store.get("models", [])
+    if not models:
+        return {
+            "llm_used": False,
+            "model_id": "",
+            "model_name": "",
+            "model": "",
+            "answer_markdown": "",
+            "notice": "尚未配置大模型。请点击页面右上角「⚙ 模型配置」添加一个或多个 OpenAI 兼容模型并设为默认。",
+        }
+
+    chosen = None
+    if model_id:
+        chosen = next((m for m in models if m["id"] == model_id), None)
+    if chosen is None:
+        chosen = next((m for m in models if m.get("is_default")), models[0])
+
+    chat_url = _normalize_chat_url(str(chosen.get("api_url", "")))
+    model = str(chosen.get("model", "")).strip()
+    api_key = str(chosen.get("api_key", "")).strip()
+    temperature = float(chosen.get("temperature", 0.2))
+
+    context_text = build_rag_context(search_res, job_cards)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = {
+        "model": model,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": f"用户问题：{query}\n\n以下是从代码库与血缘图谱中检索到的依据：\n\n{context_text}",
+            },
+        ],
+    }
+
+    resp = requests.post(chat_url, headers=headers, json=payload, timeout=120)
+    resp.raise_for_status()
+    data = resp.json()
+    answer = data["choices"][0]["message"]["content"]
+    usage = data.get("usage", {})
+    return {
+        "llm_used": True,
+        "model_id": chosen["id"],
+        "model_name": chosen.get("name") or model,
+        "model": model,
+        "answer_markdown": answer,
+        "usage": usage,
+        "notice": "",
+    }

@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: dw-code-rag-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB:-dw_code_rag}
+      POSTGRES_USER: ${PG_USER:-rag_user}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-rag_password_change_me}
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/init_schema.sql:/docker-entrypoint-initdb.d/01_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-rag_user} -d ${PG_DB:-dw_code_rag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:

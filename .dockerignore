@@ -1,0 +1,12 @@
+.git
+.env
+*.log
+output/
+__pycache__/
+*.pyc
+parsers/java-flink-parser/src/
+parsers/java-flink-parser/target/classes/
+parsers/java-flink-parser/target/maven-archiver/
+parsers/java-flink-parser/target/maven-status/
+parsers/java-flink-parser/target/flink-ast-parser-1.0.0.jar
+parsers/java-flink-parser/target/original-flink-ast-parser-1.0.0.jar
