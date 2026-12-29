@@ -27,6 +27,46 @@ import requests
 TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
 CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
+# Lightweight bilingual domain synonym expansion for Chinese <-> Java/SQL code retrieval
+BILINGUAL_SYNONYMS: dict[str, list[str]] = {
+    "休眠": ["dormancy", "sleep", "sunrise", "sunset"],
+    "逆变器": ["inverter", "inventer"],
+    "降频": ["downconversion", "distinct"],
+    "故障": ["fault", "alarm", "error"],
+    "停机": ["shutdown", "stop"],
+    "离线": ["offline"],
+    "发电": ["pv_e", "generate"],
+    "充电": ["charge", "sc_ep"],
+    "放电": ["discharge", "sdc_e"],
+    "上网": ["up_grid", "grid"],
+    "负荷": ["load"],
+    "电表": ["meter"],
+    "电站": ["station"],
+    "场站": ["station"],
+    "储能": ["storage", "battery"],
+    "并网": ["grid"],
+    "窗口": ["window"],
+    "水印": ["watermark"],
+}
+
+
+def expand_bilingual_keywords(query: str) -> list[str]:
+    """Extract informative keywords plus domain English aliases for Chinese terms."""
+    raw_toks = tokenize(query)
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for t in raw_toks:
+        if len(t) >= 2 and t not in seen:
+            seen.add(t)
+            keywords.append(t)
+    for zh, en_list in BILINGUAL_SYNONYMS.items():
+        if zh in query:
+            for en in en_list:
+                if en not in seen:
+                    seen.add(en)
+                    keywords.append(en)
+    return keywords[:24]
+
 
 def tokenize(text: str) -> list[str]:
     """Tokenize mixed Chinese + Java CamelCase + SQL snake_case identifiers."""
@@ -504,59 +544,74 @@ class CodeRagEngine:
         vec_ranks: dict[str, int] = {}
         rows_by_id: dict[str, dict[str, Any]] = {}
 
-        # Extract meaningful search keywords (English/code identifiers + Chinese 2-grams)
-        raw_toks = tokenize(query)
-        # Keep distinct informative tokens (length >= 2), cap to top 20
-        keywords: list[str] = []
-        seen_kw: set[str] = set()
-        for t in raw_toks:
-            if len(t) >= 2 and t not in seen_kw:
-                seen_kw.add(t)
-                keywords.append(t)
-            if len(keywords) >= 20:
-                break
+        # Extract meaningful search keywords (English/code identifiers + Chinese 2-grams + bilingual aliases)
+        keywords = expand_bilingual_keywords(query)
         if not keywords and query.strip():
             keywords = [query.strip().lower()]
 
+        # Core high-signal terms (exclude generic filler words like 逻辑/怎么/实现/是什么)
+        stop_words = {"逻辑", "怎么", "实现", "什么", "哪些", "如何", "是否", "代码", "计算", "分析", "处理"}
+        core_keywords = [k for k in keywords if k not in stop_words] or keywords
+
         with psycopg.connect(self.pg_dsn) as conn:
             with conn.cursor() as cur:
-                # 1) Multi-keyword ILIKE + ts_rank scoring (works natively for Chinese + Java CamelCase + SQL)
-                patterns = [f"%{kw}%" for kw in keywords]
+                # 1) Full-text multi-keyword coverage + occurrence frequency + symbol/type boost (no 6k truncation!)
+                patterns = [f"%{kw}%" for kw in core_keywords]
                 kw_sql = f"""
-                WITH kw AS (SELECT unnest(%s::text[]) AS pat)
+                WITH kw AS (SELECT unnest(%s::text[]) AS pat, unnest(%s::text[]) AS raw_kw)
                 SELECT c.chunk_id, c.job_id, c.repo_name, c.chunk_type, c.file_path, c.symbol,
                        c.start_line, c.end_line, c.calls, c.business_summary, c.code_text, c.metadata,
                        (
-                           SELECT count(*)::float
-                           FROM kw
-                           WHERE (c.symbol || ' ' || c.business_summary || ' ' || c.file_path || ' ' || left(c.code_text, 6000)) ILIKE kw.pat
-                       )
-                       + 2.0 * (
-                           SELECT count(*)::float
-                           FROM kw
-                           WHERE (c.symbol || ' ' || c.business_summary) ILIKE kw.pat
+                           -- Distinct keyword coverage across full code_text
+                           2.0 * (
+                               SELECT count(*)::float FROM kw
+                               WHERE (c.symbol || ' ' || c.business_summary || ' ' || c.code_text) ILIKE kw.pat
+                           )
+                           -- Higher weight when keyword appears in symbol / summary
+                           + 3.0 * (
+                               SELECT count(*)::float FROM kw
+                               WHERE (c.symbol || ' ' || c.business_summary) ILIKE kw.pat
+                           )
+                           -- Term frequency boost (log-scaled occurrence count in full text, capped per term)
+                           + (
+                               SELECT COALESCE(SUM(
+                                   LEAST(
+                                       (length(lower(c.code_text)) - length(replace(lower(c.code_text), kw.raw_kw, '')))
+                                       / GREATEST(length(kw.raw_kw), 1),
+                                       20
+                                   )
+                               ), 0)::float * 0.25
+                               FROM kw
+                               WHERE c.code_text ILIKE kw.pat
+                           )
+                           -- Prefer executable logic & runtime config over passive DTO/DDL
+                           + CASE
+                               WHEN c.chunk_type IN ('flink_operator', 'flink_main', 'flink_config', 'sql_task') THEN 1.5
+                               ELSE 0.0
+                             END
                        ) AS kw_score
                 FROM rag_code_chunks c
-                WHERE 1=1
+                WHERE EXISTS (
+                    SELECT 1 FROM kw
+                    WHERE (c.symbol || ' ' || c.business_summary || ' ' || c.code_text) ILIKE kw.pat
+                )
                 {where_job}
-                ORDER BY kw_score DESC, length(c.code_text) ASC
+                ORDER BY kw_score DESC
                 LIMIT %s
                 """
-                params: list[Any] = [patterns]
+                params: list[Any] = [patterns, core_keywords]
                 if scoped_jobs:
                     params.append(scoped_jobs)
                 params.append(limit)
                 cur.execute(kw_sql, params)
                 for rank_idx, r in enumerate(cur.fetchall(), start=1):
-                    if float(r[12] or 0.0) <= 0 and not scoped_jobs:
-                        continue
                     cid = r[0]
                     fts_ranks[cid] = rank_idx
                     ch = self._row_to_chunk(r)
                     ch["kw_score"] = round(float(r[12] or 0.0), 4)
                     rows_by_id[cid] = ch
 
-                # 2) Vector cosine similarity (if embedding configured)
+                # 2) Vector cosine similarity (filter out low-similarity noise < 0.48)
                 if q_vec:
                     vec_sql = f"""
                     SELECT chunk_id, job_id, repo_name, chunk_type, file_path, symbol,
@@ -564,11 +619,12 @@ class CodeRagEngine:
                            1 - (embedding <=> %s::vector) AS vec_score
                     FROM rag_code_chunks
                     WHERE embedding IS NOT NULL
+                      AND (1 - (embedding <=> %s::vector)) >= 0.48
                     {where_job}
                     ORDER BY embedding <=> %s::vector
                     LIMIT %s
                     """
-                    v_params: list[Any] = [q_vec]
+                    v_params: list[Any] = [q_vec, q_vec]
                     if scoped_jobs:
                         v_params.append(scoped_jobs)
                     v_params.extend([q_vec, limit])
@@ -578,15 +634,16 @@ class CodeRagEngine:
                         vec_ranks[cid] = rank_idx
                         rows_by_id.setdefault(cid, self._row_to_chunk(r))
 
-        # RRF Fusion (k = 60)
+        # Weighted RRF Fusion (k = 60) + normalized keyword strength tie-breaker
         k = 60
         fused: list[tuple[float, dict[str, Any]]] = []
         for cid, ch in rows_by_id.items():
             rrf = 0.0
             if cid in fts_ranks:
-                rrf += 1.0 / (k + fts_ranks[cid])
+                rrf += 1.6 / (k + fts_ranks[cid])
+                rrf += 0.0005 * min(float(ch.get("kw_score", 0.0)), 40.0)
             if cid in vec_ranks:
-                rrf += 1.0 / (k + vec_ranks[cid])
+                rrf += 0.8 / (k + vec_ranks[cid])
             ch["score"] = round(rrf, 6)
             fused.append((rrf, ch))
 
