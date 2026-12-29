@@ -97,6 +97,51 @@ def get_job_card(job_query: str) -> str:
 
 
 @mcp.tool()
+def analyze_impact(target: str, max_hops: int = 5) -> str:
+    """Calculate downstream Blast Radius (risk level, affected jobs, depth distribution) for a table, topic, or job.
+
+    Args:
+        target: Table name, Kafka topic, or job_id.
+        max_hops: Maximum downstream traversal depth (default 5).
+    """
+    res = _get_engine().analyze_impact(target=target, max_hops=max_hops)
+    return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def trace_lineage_chain(
+    query: str,
+    target_asset: str = "",
+    top_k: int = 5,
+    max_chain_jobs: int = 5,
+) -> str:
+    """Trace an end-to-end upstream -> core -> downstream job chain with ordered code chunks and Nacos configs.
+
+    Args:
+        query: Business question or logic to trace across multiple jobs.
+        target_asset: Optional starting table, Kafka topic, or job_id.
+        top_k: Initial retrieval hits used to locate the core job (default 5).
+        max_chain_jobs: Maximum number of chained jobs (default 5).
+    """
+    eng = _get_engine()
+    search_res = eng.search_code_and_logic(
+        query=query, target_asset=target_asset, top_k=top_k, expand_1hop=False
+    )
+    chain = eng.build_lineage_chain(
+        query=query,
+        initial_results=search_res.get("results", []),
+        target_asset=target_asset,
+        max_chain_jobs=max_chain_jobs,
+    )
+    for st in chain.get("stages", []):
+        for ch in st.get("chunks", []):
+            code = ch.get("code_text", "")
+            if len(code) > 2400:
+                ch["code_text"] = code[:2400] + "\n... [truncated]"
+    return json.dumps(chain, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
 def get_recent_mr_diff(repo_name: str, days: int = 7, max_commits: int = 5) -> str:
     """Query recent GitLab commits and merged MRs for a repository to check recent code changes.
 

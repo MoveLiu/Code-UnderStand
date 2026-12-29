@@ -20,3 +20,5 @@ services:
       - DW_GITLAB_CONFIG=/data/user-config/gitlab_url.json
       - DW_NACOS_CONFIG=/data/user-config/nacos.json
       - DW_LLM_CONFIG=/app/output/llm-settings.json
+      - ENABLE_MCP=${ENABLE_MCP:-true}
+      - MCP_API_TOKEN=${MCP_API_TOKEN:-}

@@ -357,6 +357,42 @@
     .dag-drawer h4 { margin: 0 0 8px; color: #93c5fd; font-size: 14px; word-break: break-all; }
     .kv-line { margin: 6px 0; font-size: 12px; color: #cbd5e1; word-break: break-all; }
     .kv-line strong { color: var(--muted); }
+    .mcp-grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; margin-top: 14px; }
+    @media (max-width: 960px) { .mcp-grid { grid-template-columns: 1fr; } }
+    .mcp-tool-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      cursor: pointer;
+      transition: border-color .15s, background .15s;
+      margin-bottom: 10px;
+    }
+    .mcp-tool-item:hover { border-color: #60a5fa; }
+    .mcp-tool-item.active { border-color: var(--primary); background: rgba(59, 130, 246, 0.12); }
+    .mcp-subtabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .mcp-subtab {
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .mcp-subtab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    textarea.mcp-editor {
+      width: 100%;
+      min-height: 150px;
+      background: var(--bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      resize: vertical;
+    }
   </style>
 </head>
 <body>
@@ -368,6 +404,7 @@
     <div class="tabs">
       <button class="tab-btn active" onclick="switchTab('repos')">Git 仓库同步与清理</button>
       <button class="tab-btn" onclick="switchTab('search')">在线血缘与智能问答</button>
+      <button class="tab-btn" onclick="switchTab('mcp')">MCP 接入中心</button>
       <button class="btn btn-ghost btn-sm" id="btnLlmSettings" onclick="openLlmModal()" style="margin-left:8px;">⚙ 模型配置</button>
     </div>
   </header>
@@ -518,6 +555,83 @@
       </div>
       <div id="searchResultBox" class="hidden"></div>
     </section>
+
+    <!-- TAB 3: MCP CONNECT & PLAYGROUND -->
+    <section id="tab-mcp" class="hidden">
+      <div class="cards">
+        <div class="card">
+          <div class="label">远程 MCP 状态</div>
+          <div class="val" id="mcpStatusVal" style="font-size:20px;">加载中...</div>
+          <div class="sub" id="mcpProtocolSub">协议：Streamable HTTP (JSON-RPC 2.0)</div>
+        </div>
+        <div class="card" style="grid-column: span 2;">
+          <div class="label">远程 MCP 接入地址 (Endpoint URL)</div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+            <code id="mcpEndpointUrl" class="mono" style="font-size:14px;color:#93c5fd;word-break:break-all;">-</code>
+            <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('mcpEndpointUrl').textContent, '已复制 MCP Endpoint URL')">复制 URL</button>
+            <button class="btn btn-primary btn-sm" id="btnMcpPing" onclick="testMcpHandshake()">⚡ 握手测试</button>
+          </div>
+          <div class="sub" id="mcpAuthSub">鉴权状态：检查中...</div>
+        </div>
+        <div class="card">
+          <div class="label">已注册 MCP 工具</div>
+          <div class="val" id="mcpToolCount">-</div>
+          <div class="sub">血缘 / 检索 / 串联 / 影响半径 / MR</div>
+        </div>
+      </div>
+
+      <div class="ref-card" style="margin-bottom:16px;">
+        <div class="ref-head" style="margin-bottom:10px;">
+          <div>
+            <strong style="font-size:14px;color:#93c5fd;">快速接入配置（复制即可在 AI IDE / Agent 平台直连）</strong>
+            <span style="font-size:12px;color:var(--muted);margin-left:8px;">无需本地安装 Python，不暴露数据库密码</span>
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="copyCurrentMcpSnippet()">📋 复制配置代码</button>
+        </div>
+        <div class="mcp-subtabs">
+          <button class="mcp-subtab active" data-client="cursor" onclick="selectMcpClient('cursor')">Cursor (.cursor/mcp.json)</button>
+          <button class="mcp-subtab" data-client="antigravity" onclick="selectMcpClient('antigravity')">Antigravity / Claude / Windsurf</button>
+          <button class="mcp-subtab" data-client="dify" onclick="selectMcpClient('dify')">Dify / 通用 HTTP MCP</button>
+          <button class="mcp-subtab" data-client="stdio" onclick="selectMcpClient('stdio')">本地 stdio 模式</button>
+        </div>
+        <pre id="mcpSnippetBox" style="margin:0;"><code>正在生成配置...</code></pre>
+        <div id="mcpHandshakeResult" class="hidden" style="margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:12.5px;"></div>
+      </div>
+
+      <div class="mcp-grid">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <strong style="font-size:13.5px;color:#93c5fd;">MCP 工具目录（点击选择调试）</strong>
+            <button class="btn btn-ghost btn-sm" onclick="loadMcpInfo()">刷新</button>
+          </div>
+          <div id="mcpToolList" style="color:var(--muted);font-size:13px;">正在加载工具列表...</div>
+        </div>
+
+        <div class="ref-card" style="margin-bottom:0;">
+          <div class="ref-head" style="margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;color:#93c5fd;">🧪 MCP 在线调试台 (tools/call)</strong>
+              <span id="mcpActiveToolBadge" class="badge b-flink" style="margin-left:8px;">未选择</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="mcpCallLatency" class="mono" style="font-size:12px;color:var(--muted);"></span>
+              <button class="btn btn-ghost btn-sm" onclick="resetMcpExampleArgs()">填充示例参数</button>
+              <button class="btn btn-primary btn-sm" id="btnMcpRun" onclick="runMcpToolCall()">▶ 发送 tools/call</button>
+            </div>
+          </div>
+          <div id="mcpActiveToolDesc" style="font-size:12.5px;color:var(--muted);margin-bottom:8px;">请在左侧选择一个 MCP 工具</div>
+          <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">调用参数 (JSON arguments)</label>
+          <textarea id="mcpArgsEditor" class="mcp-editor" spellcheck="false">{}</textarea>
+          <div style="margin-top:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span style="font-size:12px;color:var(--muted);">JSON-RPC 2.0 响应结果</span>
+              <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('mcpCallOutput').textContent, '已复制响应内容')">复制响应</button>
+            </div>
+            <pre id="mcpCallOutput" style="min-height:180px;max-height:460px;margin:0;"><code>点击“发送 tools/call”向 POST /mcp 发起真实 MCP 协议调用...</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- MULTI-MODEL LLM & RERANK CONFIG MODAL -->
@@ -658,10 +772,17 @@
 
     function switchTab(tab) {
       document.querySelectorAll(".tab-btn").forEach((b, i) => {
-        b.classList.toggle("active", (tab === "repos" && i === 0) || (tab === "search" && i === 1));
+        b.classList.toggle(
+          "active",
+          (tab === "repos" && i === 0) || (tab === "search" && i === 1) || (tab === "mcp" && i === 2)
+        );
       });
       document.getElementById("tab-repos").classList.toggle("hidden", tab !== "repos");
       document.getElementById("tab-search").classList.toggle("hidden", tab !== "search");
+      document.getElementById("tab-mcp").classList.toggle("hidden", tab !== "mcp");
+      if (tab === "mcp" && !mcpInfoCache) {
+        loadMcpInfo();
+      }
     }
 
     async function loadRepos() {
@@ -1746,6 +1867,260 @@
       } finally {
         btn.disabled = false;
         btn.textContent = "AI 智能解析";
+      }
+    }
+
+    let mcpInfoCache = null;
+    let mcpSelectedClient = "cursor";
+    let mcpSelectedTool = null;
+
+    function getMcpEndpointUrl() {
+      const ep = (mcpInfoCache && mcpInfoCache.endpoint_path) || "/mcp";
+      return `${window.location.origin}${ep}`;
+    }
+
+    async function copyText(text, okMsg = "已复制到剪贴板") {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        showToast(okMsg);
+      } catch (e) {
+        showToast("复制失败，请手动选中复制", true);
+      }
+    }
+
+    function renderMcpSnippet() {
+      const url = getMcpEndpointUrl();
+      const authReq = Boolean(mcpInfoCache && mcpInfoCache.auth_required);
+      const headersObj = authReq ? { Authorization: "Bearer <YOUR_MCP_API_TOKEN>" } : undefined;
+      let snippet = "";
+      if (mcpSelectedClient === "cursor") {
+        const cfg = { mcpServers: { "code-understand": { url, ...(headersObj ? { headers: headersObj } : {}) } } };
+        snippet = JSON.stringify(cfg, null, 2);
+      } else if (mcpSelectedClient === "antigravity") {
+        const cfg = {
+          mcpServers: {
+            "code-understand": {
+              serverUrl: url,
+              transport: "streamable-http",
+              ...(headersObj ? { headers: headersObj } : {})
+            }
+          }
+        };
+        snippet = JSON.stringify(cfg, null, 2);
+      } else if (mcpSelectedClient === "dify") {
+        snippet = [
+          `# Streamable HTTP MCP Endpoint (JSON-RPC 2.0)`,
+          `URL: ${url}`,
+          `Transport: Streamable HTTP (POST JSON-RPC 2.0)`,
+          authReq ? `Header: Authorization: Bearer <YOUR_MCP_API_TOKEN>` : `Auth: None (内网信任模式，可在 .env 配置 MCP_API_TOKEN 开启鉴权)`,
+          ``,
+          `# curl 快速验证 tools/list:`,
+          `curl -s -X POST "${url}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          ...(authReq ? [`  -H "Authorization: Bearer <YOUR_MCP_API_TOKEN>" \\`] : []),
+          `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`
+        ].join("\n");
+      } else {
+        const cfg = {
+          mcpServers: {
+            "code-understand-local": {
+              command: "python",
+              args: ["mcp_server/server.py"],
+              env: {
+                PG_DSN: "postgresql://<user>:<password>@<host>:5432/<db>"
+              }
+            }
+          }
+        };
+        snippet = JSON.stringify(cfg, null, 2);
+      }
+      document.getElementById("mcpSnippetBox").innerHTML = `<code>${escapeHtml(snippet)}</code>`;
+    }
+
+    function selectMcpClient(client) {
+      mcpSelectedClient = client;
+      document.querySelectorAll(".mcp-subtab").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.client === client);
+      });
+      renderMcpSnippet();
+    }
+
+    function copyCurrentMcpSnippet() {
+      const code = document.getElementById("mcpSnippetBox").textContent || "";
+      copyText(code, "已复制 MCP 接入配置");
+    }
+
+    function selectMcpTool(name) {
+      const tools = (mcpInfoCache && mcpInfoCache.tools) || [];
+      const found = tools.find(t => t.name === name);
+      if (!found) return;
+      mcpSelectedTool = found;
+      document.querySelectorAll(".mcp-tool-item").forEach(el => {
+        el.classList.toggle("active", el.dataset.tool === name);
+      });
+      document.getElementById("mcpActiveToolBadge").textContent = found.name;
+      document.getElementById("mcpActiveToolDesc").textContent = `${found.title || ""} — ${found.description || ""}`;
+      document.getElementById("mcpArgsEditor").value = JSON.stringify(found.example_args || {}, null, 2);
+    }
+
+    function resetMcpExampleArgs() {
+      if (!mcpSelectedTool) return;
+      document.getElementById("mcpArgsEditor").value = JSON.stringify(mcpSelectedTool.example_args || {}, null, 2);
+    }
+
+    async function loadMcpInfo() {
+      try {
+        const res = await fetch("/api/v1/mcp/info");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "加载 MCP 信息失败");
+        mcpInfoCache = data;
+        const enabled = Boolean(data.enabled);
+        const statusEl = document.getElementById("mcpStatusVal");
+        statusEl.textContent = enabled ? "● 运行中 (Enabled)" : "○ 已关闭 (Disabled)";
+        statusEl.style.color = enabled ? "#4ade80" : "#f87171";
+        document.getElementById("mcpProtocolSub").textContent = `协议：${data.transport || "streamable-http"} · v${data.protocol_version || "2025-03-26"}`;
+        document.getElementById("mcpEndpointUrl").textContent = getMcpEndpointUrl();
+        document.getElementById("mcpAuthSub").textContent = data.auth_required
+          ? "鉴权：已启用 Bearer Token (MCP_API_TOKEN)"
+          : "鉴权：未开启（可在容器环境变量设置 MCP_API_TOKEN 启用）";
+        const tools = data.tools || [];
+        document.getElementById("mcpToolCount").textContent = tools.length;
+
+        const listEl = document.getElementById("mcpToolList");
+        listEl.innerHTML = tools.map(t => {
+          const reqFields = ((t.inputSchema && t.inputSchema.required) || []).join(", ");
+          return `
+            <div class="mcp-tool-item" data-tool="${escapeHtml(t.name)}" onclick="selectMcpTool('${escapeHtml(t.name)}')">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <strong class="mono" style="font-size:13px;color:#e2e8f0;">${escapeHtml(t.name)}</strong>
+                <span class="badge b-synced" style="font-size:11px;">${escapeHtml(t.title || "Tool")}</span>
+              </div>
+              <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.45;">${escapeHtml(t.description || "")}</div>
+              ${reqFields ? `<div style="font-size:11px;color:#93c5fd;margin-top:5px;">必填参数: <span class="mono">${escapeHtml(reqFields)}</span></div>` : ""}
+            </div>
+          `;
+        }).join("");
+
+        renderMcpSnippet();
+        if (tools.length && !mcpSelectedTool) {
+          selectMcpTool(tools[0].name);
+        }
+      } catch (e) {
+        showToast("加载 MCP 状态失败: " + e.message, true);
+      }
+    }
+
+    async function testMcpHandshake() {
+      const btn = document.getElementById("btnMcpPing");
+      const box = document.getElementById("mcpHandshakeResult");
+      btn.disabled = true;
+      btn.textContent = "握手中...";
+      box.classList.remove("hidden");
+      box.innerHTML = `<span style="color:var(--muted);">正在向 POST /mcp 发送 initialize &amp; tools/list ...</span>`;
+      const t0 = performance.now();
+      try {
+        const initRes = await fetch("/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "Code-UnderStand-WebUI", version: "1.0.0" }
+            }
+          })
+        });
+        const sid = initRes.headers.get("Mcp-Session-Id") || "";
+        const initData = await initRes.json();
+        if (!initRes.ok || initData.error) throw new Error((initData.error && initData.error.message) || `HTTP ${initRes.status}`);
+
+        const listRes = await fetch("/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(sid ? { "Mcp-Session-Id": sid } : {}) },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+        });
+        const listData = await listRes.json();
+        const ms = Math.round(performance.now() - t0);
+        const srv = (initData.result && initData.result.serverInfo) || {};
+        const toolNames = ((listData.result && listData.result.tools) || []).map(t => t.name);
+        box.style.borderColor = "#22c55e";
+        box.innerHTML = `
+          <div style="color:#4ade80;font-weight:600;">✅ MCP 握手成功（${ms} ms）</div>
+          <div style="margin-top:4px;color:#cbd5e1;">
+            Server: <span class="mono">${escapeHtml(srv.name || "-")} v${escapeHtml(srv.version || "-")}</span> ｜
+            Protocol: <span class="mono">${escapeHtml((initData.result && initData.result.protocolVersion) || "-")}</span> ｜
+            Session: <span class="mono">${escapeHtml(sid.slice(0, 12) || "-")}</span>
+          </div>
+          <div style="margin-top:4px;color:var(--muted);">可用工具 (${toolNames.length}): <span class="mono">${escapeHtml(toolNames.join(", "))}</span></div>
+        `;
+      } catch (e) {
+        box.style.borderColor = "#ef4444";
+        box.innerHTML = `<div style="color:#f87171;">❌ MCP 握手失败：${escapeHtml(e.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ 握手测试";
+      }
+    }
+
+    async function runMcpToolCall() {
+      if (!mcpSelectedTool) {
+        showToast("请先在左侧选择一个 MCP 工具", true);
+        return;
+      }
+      let parsedArgs = {};
+      try {
+        parsedArgs = JSON.parse(document.getElementById("mcpArgsEditor").value || "{}");
+      } catch (e) {
+        showToast("参数 JSON 格式错误: " + e.message, true);
+        return;
+      }
+      const btn = document.getElementById("btnMcpRun");
+      const outEl = document.getElementById("mcpCallOutput");
+      const latEl = document.getElementById("mcpCallLatency");
+      btn.disabled = true;
+      btn.textContent = "调用中...";
+      outEl.innerHTML = `<code>正在调用 MCP tool: ${escapeHtml(mcpSelectedTool.name)} ...</code>`;
+      const t0 = performance.now();
+      try {
+        const res = await fetch("/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: Date.now(),
+            method: "tools/call",
+            params: { name: mcpSelectedTool.name, arguments: parsedArgs }
+          })
+        });
+        const data = await res.json();
+        const ms = Math.round(performance.now() - t0);
+        latEl.textContent = `${ms} ms`;
+        if (data.result && Array.isArray(data.result.content) && data.result.content[0] && data.result.content[0].text) {
+          // Pretty print inner JSON text if possible
+          const txt = data.result.content[0].text;
+          outEl.innerHTML = `<code>${escapeHtml(txt)}</code>`;
+        } else {
+          outEl.innerHTML = `<code>${escapeHtml(JSON.stringify(data, null, 2))}</code>`;
+        }
+      } catch (e) {
+        outEl.innerHTML = `<code style="color:#fca5a5;">调用失败: ${escapeHtml(e.message)}</code>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "▶ 发送 tools/call";
       }
     }
 

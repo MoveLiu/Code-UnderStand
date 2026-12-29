@@ -32,6 +32,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from mcp_server.mcp_http import (
+    DEFAULT_PROTOCOL_VERSION,
+    MCP_SERVER_NAME,
+    MCP_SERVER_VERSION,
+    MCP_TOOLS,
+    handle_mcp_jsonrpc,
+)
 from retrieval.engine import CodeRagEngine
 from retrieval.gitlab_diff import get_recent_mr_diff
 from retrieval.llm_answer import (
@@ -50,6 +57,8 @@ WEB_VENDOR_DIR = ROOT / "web" / "vendor"
 ENGINE: CodeRagEngine | None = None
 REPO_MGR: RepoManager | None = None
 API_KEY: str = ""
+ENABLE_MCP: bool = os.getenv("ENABLE_MCP", "true").strip().lower() not in ("0", "false", "no", "off")
+MCP_API_TOKEN: str = os.getenv("MCP_API_TOKEN", "").strip()
 
 
 def _reload_engine_if_json_mode() -> None:
@@ -99,16 +108,32 @@ class RagHttpHandler(BaseHTTPRequestHandler):
         # Keep console concise
         return
 
-    def _send_json(self, code: int, payload: Any) -> None:
+    def _send_json(self, code: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version")
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_empty(self, code: int, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version")
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
 
     def _send_html(self, code: int, html: str) -> None:
         body = html.encode("utf-8")
@@ -135,19 +160,32 @@ class RagHttpHandler(BaseHTTPRequestHandler):
         self._send_json(401, {"error_code": 1001, "error_msg": "Invalid Authorization Bearer token"})
         return False
 
-    def _read_body(self) -> dict[str, Any]:
+    def _check_mcp_auth(self) -> bool:
+        token = MCP_API_TOKEN or API_KEY
+        if not token:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth == f"Bearer {token}":
+            return True
+        self._send_json(
+            401,
+            {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized: invalid Bearer token"}},
+        )
+        return False
+
+    def _read_body_any(self) -> Any:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
 
+    def _read_body(self) -> dict[str, Any]:
+        data = self._read_body_any()
+        return data if isinstance(data, dict) else {}
+
     def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.end_headers()
+        self._send_empty(204)
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -182,6 +220,46 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                     "embedding_enabled": bool(ENGINE.embedding_url),
                     "llm_configured": bool(llm_cfg.get("llm_configured")),
                     "llm_model": llm_cfg.get("llm_model", ""),
+                    "mcp_enabled": ENABLE_MCP,
+                    "mcp_endpoint": "/mcp" if ENABLE_MCP else "",
+                    "mcp_tools": len(MCP_TOOLS) if ENABLE_MCP else 0,
+                },
+            )
+            return
+
+        if path == "/mcp":
+            if not ENABLE_MCP:
+                self._send_json(404, {"error": "Remote MCP is disabled (set ENABLE_MCP=true to enable)"})
+                return
+            if not self._check_mcp_auth():
+                return
+            self._send_json(
+                200,
+                {
+                    "name": MCP_SERVER_NAME,
+                    "version": MCP_SERVER_VERSION,
+                    "transport": "streamable-http",
+                    "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                    "tools_count": len(MCP_TOOLS),
+                    "hint": "Send MCP JSON-RPC 2.0 requests (initialize, tools/list, tools/call) via POST /mcp",
+                },
+            )
+            return
+
+        if path == "/api/v1/mcp/info":
+            if not self._check_auth():
+                return
+            self._send_json(
+                200,
+                {
+                    "enabled": ENABLE_MCP,
+                    "server_name": MCP_SERVER_NAME,
+                    "version": MCP_SERVER_VERSION,
+                    "transport": "streamable-http",
+                    "protocol_version": DEFAULT_PROTOCOL_VERSION,
+                    "endpoint_path": "/mcp",
+                    "auth_required": bool(MCP_API_TOKEN or API_KEY),
+                    "tools": MCP_TOOLS,
                 },
             )
             return
@@ -221,9 +299,18 @@ class RagHttpHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Unknown path: {path}"})
 
     def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/mcp":
+            if not ENABLE_MCP:
+                self._send_json(404, {"error": "Remote MCP is disabled"})
+                return
+            if not self._check_mcp_auth():
+                return
+            self._send_empty(204)
+            return
+
         if not self._check_auth():
             return
-        path = urlparse(self.path).path
         assert REPO_MGR is not None
 
         if path.startswith("/api/v1/repos/"):
@@ -257,10 +344,38 @@ class RagHttpHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Unknown DELETE path: {path}"})
 
     def do_POST(self) -> None:
-        if not self._check_auth():
-            return
         path = urlparse(self.path).path
         assert ENGINE is not None and REPO_MGR is not None
+
+        if path == "/mcp":
+            if not ENABLE_MCP:
+                self._send_json(404, {"error": "Remote MCP is disabled (set ENABLE_MCP=true to enable)"})
+                return
+            if not self._check_mcp_auth():
+                return
+            try:
+                payload = self._read_body_any()
+                status_code, resp_obj, extra_headers = handle_mcp_jsonrpc(
+                    ENGINE, payload, session_id=self.headers.get("Mcp-Session-Id")
+                )
+                if resp_obj is None:
+                    self._send_empty(status_code, extra_headers=extra_headers)
+                else:
+                    self._send_json(status_code, resp_obj, extra_headers=extra_headers)
+            except json.JSONDecodeError as exc:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                )
+            except Exception as exc:
+                self._send_json(
+                    500,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"Internal error: {exc}"}},
+                )
+            return
+
+        if not self._check_auth():
+            return
 
         try:
             body = self._read_body()
@@ -533,16 +648,20 @@ class RagHttpHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global ENGINE, REPO_MGR, API_KEY
+    global ENGINE, REPO_MGR, API_KEY, ENABLE_MCP, MCP_API_TOKEN
     parser = argparse.ArgumentParser(description="Start DW Code RAG HTTP API & Web Admin Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--pg-dsn", default=os.getenv("PG_DSN", ""))
     parser.add_argument("--artifacts", default=os.getenv("ARTIFACTS_PATH", ""))
     parser.add_argument("--api-key", default=os.getenv("RAG_API_KEY", ""))
+    parser.add_argument("--disable-mcp", action="store_true", help="Disable remote /mcp Streamable HTTP endpoint")
     args = parser.parse_args()
 
     API_KEY = args.api_key
+    if args.disable_mcp:
+        ENABLE_MCP = False
+    MCP_API_TOKEN = os.getenv("MCP_API_TOKEN", "").strip()
     llm_raw = load_llm_settings(masked=False)
     ENGINE = CodeRagEngine(
         pg_dsn=args.pg_dsn,
@@ -553,7 +672,8 @@ def main() -> None:
     )
     REPO_MGR = RepoManager(pg_dsn=args.pg_dsn, artifacts_path=args.artifacts)
     server = ThreadingHTTPServer((args.host, args.port), RagHttpHandler)
-    print(f"[http_api] Web Admin & API running at http://{args.host}:{args.port} (mode={ENGINE.mode})")
+    mcp_note = f", mcp=http://{args.host}:{args.port}/mcp" if ENABLE_MCP else ", mcp=disabled"
+    print(f"[http_api] Web Admin & API running at http://{args.host}:{args.port} (mode={ENGINE.mode}{mcp_note})")
     server.serve_forever()
 
 

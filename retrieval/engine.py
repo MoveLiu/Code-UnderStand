@@ -817,3 +817,42 @@ class CodeRagEngine:
             "code_text": r[10] or "",
             "metadata": r[11] or {},
         }
+
+    def analyze_impact(self, target: str, max_hops: int = 5) -> dict[str, Any]:
+        """Calculate downstream Blast Radius (risk level, direct/indirect jobs, tables, topics)."""
+        down = self.query_lineage(target=target, direction="downstream", max_hops=max_hops)
+        edges = down.get("edges", [])
+        direct_jobs: set[str] = set()
+        indirect_jobs: set[str] = set()
+        affected_tables: set[str] = set()
+        affected_topics: set[str] = set()
+        for e in edges:
+            hop = int(e.get("hop", 1))
+            if e.get("dst_type") == "job":
+                if hop == 1:
+                    direct_jobs.add(e["dst_name"])
+                else:
+                    indirect_jobs.add(e["dst_name"])
+            elif e.get("dst_type") == "table":
+                affected_tables.add(e["dst_name"])
+            elif e.get("dst_type") == "kafka_topic":
+                affected_topics.add(e["dst_name"])
+
+        indirect_only = sorted(indirect_jobs - direct_jobs)
+        all_jobs = sorted(direct_jobs | indirect_jobs)
+        total_impact = len(all_jobs) + len(affected_tables)
+        risk_level = "HIGH" if total_impact >= 8 else ("MEDIUM" if total_impact >= 3 else "LOW")
+
+        return {
+            "mode": down.get("mode", self.mode),
+            "target": target,
+            "max_hops": max_hops,
+            "risk_level": risk_level,
+            "total_downstream_jobs": len(all_jobs),
+            "direct_jobs": sorted(direct_jobs),
+            "indirect_jobs": indirect_only,
+            "affected_tables": sorted(affected_tables),
+            "affected_topics": sorted(affected_topics),
+            "total_edges": len(edges),
+            "edges": edges[:120],
+        }
