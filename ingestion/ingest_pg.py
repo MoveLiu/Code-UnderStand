@@ -312,6 +312,64 @@ def ingest_artifacts(
                 else:
                     cur.execute("DELETE FROM rag_code_chunks WHERE job_id = %s", (job_id,))
 
+                # Persist auto-extracted SQL metrics (preserves manual catalog entries)
+                if art.get("job_type") == "offline_sql_dag":
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS rag_metrics (
+                            metric_id   TEXT PRIMARY KEY,
+                            metric_name TEXT NOT NULL,
+                            metric_code TEXT DEFAULT '',
+                            asset_name  TEXT NOT NULL,
+                            column_name TEXT DEFAULT '',
+                            expression  TEXT DEFAULT '',
+                            description TEXT DEFAULT '',
+                            domain      TEXT DEFAULT '',
+                            source_type TEXT NOT NULL DEFAULT 'sql_auto',
+                            repo_name   TEXT DEFAULT '',
+                            job_id      TEXT DEFAULT '',
+                            updated_at  TIMESTAMPTZ DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cur.execute(
+                        "DELETE FROM rag_metrics WHERE job_id = %s AND source_type = 'sql_auto'",
+                        (job_id,),
+                    )
+                    for ch in chunks:
+                        mdefs = (ch.get("metadata") or {}).get("metric_defs") or []
+                        for md in mdefs:
+                            asset_n = str(md.get("asset_name", "")).strip().lower()
+                            col_n = str(md.get("column_name", "")).strip().lower()
+                            if not asset_n or not col_n:
+                                continue
+                            cur.execute(
+                                """
+                                INSERT INTO rag_metrics (
+                                    metric_id, metric_name, metric_code, asset_name, column_name,
+                                    expression, description, source_type, repo_name, job_id, updated_at
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'sql_auto', %s, %s, NOW())
+                                ON CONFLICT (metric_id) DO UPDATE SET
+                                    metric_name = EXCLUDED.metric_name,
+                                    expression = EXCLUDED.expression,
+                                    description = EXCLUDED.description,
+                                    repo_name = EXCLUDED.repo_name,
+                                    job_id = EXCLUDED.job_id,
+                                    updated_at = NOW()
+                                """,
+                                (
+                                    f"sql::{asset_n}::{col_n}",
+                                    str(md.get("metric_name", col_n))[:200],
+                                    col_n,
+                                    asset_n,
+                                    col_n,
+                                    str(md.get("expression", ""))[:500],
+                                    str(md.get("description", ""))[:500],
+                                    art["repo_name"],
+                                    job_id,
+                                ),
+                            )
+
                 # Commit per job so progress is persisted incrementally
                 conn.commit()
     return stats

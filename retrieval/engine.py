@@ -856,3 +856,337 @@ class CodeRagEngine:
             "total_edges": len(edges),
             "edges": edges[:120],
         }
+
+    # ------------------------------------------------------------------
+    # Lightweight Metric Catalog & Business-Table -> Impacted Metrics
+    # ------------------------------------------------------------------
+    def _pg_conn(self) -> Any:
+        import psycopg
+
+        return psycopg.connect(self.pg_dsn)
+
+    def _ensure_metrics_table(self, conn: Any) -> None:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rag_metrics (
+                    metric_id   TEXT PRIMARY KEY,
+                    metric_name TEXT NOT NULL,
+                    metric_code TEXT DEFAULT '',
+                    asset_name  TEXT NOT NULL,
+                    column_name TEXT DEFAULT '',
+                    expression  TEXT DEFAULT '',
+                    description TEXT DEFAULT '',
+                    domain      TEXT DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'sql_auto',
+                    repo_name   TEXT DEFAULT '',
+                    job_id      TEXT DEFAULT '',
+                    updated_at  TIMESTAMPTZ DEFAULT NOW()
+                );
+                CREATE INDEX IF NOT EXISTS idx_rag_metrics_asset ON rag_metrics (lower(asset_name));
+                CREATE INDEX IF NOT EXISTS idx_rag_metrics_repo ON rag_metrics (repo_name);
+                CREATE INDEX IF NOT EXISTS idx_rag_metrics_source ON rag_metrics (source_type);
+                """
+            )
+
+    def query_metric_impact(self, target: str, max_hops: int = 5) -> dict[str, Any]:
+        """Given a business table, Kafka topic, or job, deterministically list all impacted downstream metrics."""
+        impact = self.analyze_impact(target=target, max_hops=max_hops)
+        # Track minimum hop for every affected asset (target itself is hop 0)
+        asset_hops: dict[str, int] = {}
+        t_low = target.strip().lower()
+        if t_low:
+            asset_hops[t_low] = 0
+            asset_hops[t_low.split(".")[-1]] = 0
+
+        for e in impact.get("edges", []):
+            hop = int(e.get("hop", 1))
+            for key_t, key_n in (("dst_type", "dst_name"), ("src_type", "src_name")):
+                ntype = e.get(key_t, "")
+                nname = str(e.get(key_n, "")).strip().lower()
+                if not nname or ntype not in ("table", "kafka_topic", "pg_cdc"):
+                    continue
+                if key_t == "src_type" and hop > 1:
+                    continue
+                h_val = 0 if (key_t == "src_type" and nname == t_low) else hop
+                if nname not in asset_hops or h_val < asset_hops[nname]:
+                    asset_hops[nname] = h_val
+                leaf = nname.split(".")[-1]
+                if leaf not in asset_hops or h_val < asset_hops[leaf]:
+                    asset_hops[leaf] = h_val
+
+        matched_metrics: list[dict[str, Any]] = []
+        if self.mode == "postgres" and asset_hops:
+            keys = sorted(asset_hops.keys())
+            with self._pg_conn() as conn:
+                self._ensure_metrics_table(conn)
+                conn.commit()
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT metric_id, metric_name, metric_code, asset_name, column_name,
+                               expression, description, domain, source_type, repo_name, job_id
+                        FROM rag_metrics
+                        WHERE lower(asset_name) = ANY(%s)
+                           OR lower(split_part(asset_name, '.', array_length(string_to_array(asset_name, '.'), 1))) = ANY(%s)
+                        ORDER BY (source_type = 'manual') DESC, asset_name, column_name
+                        LIMIT 400
+                        """,
+                        (keys, keys),
+                    )
+                    for r in cur.fetchall():
+                        a_low = (r[3] or "").lower()
+                        a_leaf = a_low.split(".")[-1]
+                        hop = asset_hops.get(a_low, asset_hops.get(a_leaf, 1))
+                        matched_metrics.append(
+                            {
+                                "metric_id": r[0],
+                                "metric_name": r[1],
+                                "metric_code": r[2] or "",
+                                "asset_name": r[3],
+                                "column_name": r[4] or "",
+                                "expression": r[5] or "",
+                                "description": r[6] or "",
+                                "domain": r[7] or "",
+                                "source_type": r[8] or "sql_auto",
+                                "repo_name": r[9] or "",
+                                "job_id": r[10] or "",
+                                "hop": hop,
+                            }
+                        )
+
+        matched_metrics.sort(key=lambda m: (m["hop"], 0 if m["source_type"] == "manual" else 1, m["asset_name"], m["column_name"]))
+        impacted_assets_with_metrics = sorted({m["asset_name"] for m in matched_metrics})
+        return {
+            "mode": self.mode,
+            "target": target,
+            "max_hops": max_hops,
+            "risk_level": impact["risk_level"],
+            "affected_metrics_count": len(matched_metrics),
+            "affected_metric_assets_count": len(impacted_assets_with_metrics),
+            "total_downstream_jobs": impact["total_downstream_jobs"],
+            "direct_jobs": impact["direct_jobs"],
+            "indirect_jobs": impact["indirect_jobs"],
+            "affected_tables": impact["affected_tables"],
+            "affected_topics": impact["affected_topics"],
+            "total_edges": impact["total_edges"],
+            "metrics": matched_metrics,
+        }
+
+    def list_metrics(
+        self, keyword: str = "", asset: str = "", source_type: str = "", limit: int = 200
+    ) -> dict[str, Any]:
+        if self.mode != "postgres":
+            return {"mode": self.mode, "summary": {"total": 0, "sql_auto": 0, "manual": 0, "assets": 0}, "metrics": []}
+
+        with self._pg_conn() as conn:
+            self._ensure_metrics_table(conn)
+            conn.commit()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*),
+                           COUNT(*) FILTER (WHERE source_type = 'sql_auto'),
+                           COUNT(*) FILTER (WHERE source_type = 'manual'),
+                           COUNT(DISTINCT lower(asset_name))
+                    FROM rag_metrics
+                    """
+                )
+                s_row = cur.fetchone() or (0, 0, 0, 0)
+
+                conds: list[str] = []
+                params: list[Any] = []
+                if keyword.strip():
+                    kw = f"%{keyword.strip()}%"
+                    conds.append("(metric_name ILIKE %s OR metric_code ILIKE %s OR asset_name ILIKE %s OR column_name ILIKE %s OR description ILIKE %s)")
+                    params.extend([kw, kw, kw, kw, kw])
+                if asset.strip():
+                    conds.append("asset_name ILIKE %s")
+                    params.append(f"%{asset.strip()}%")
+                if source_type.strip() in ("sql_auto", "manual"):
+                    conds.append("source_type = %s")
+                    params.append(source_type.strip())
+
+                where_sql = ("WHERE " + " AND ".join(conds)) if conds else ""
+                params.append(max(1, min(limit, 500)))
+                cur.execute(
+                    f"""
+                    SELECT metric_id, metric_name, metric_code, asset_name, column_name,
+                           expression, description, domain, source_type, repo_name, job_id,
+                           to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS')
+                    FROM rag_metrics
+                    {where_sql}
+                    ORDER BY (source_type = 'manual') DESC, updated_at DESC, asset_name, column_name
+                    LIMIT %s
+                    """,
+                    params,
+                )
+                rows = [
+                    {
+                        "metric_id": r[0],
+                        "metric_name": r[1],
+                        "metric_code": r[2] or "",
+                        "asset_name": r[3],
+                        "column_name": r[4] or "",
+                        "expression": r[5] or "",
+                        "description": r[6] or "",
+                        "domain": r[7] or "",
+                        "source_type": r[8] or "sql_auto",
+                        "repo_name": r[9] or "",
+                        "job_id": r[10] or "",
+                        "updated_at": r[11] or "",
+                    }
+                    for r in cur.fetchall()
+                ]
+        return {
+            "mode": self.mode,
+            "summary": {
+                "total": int(s_row[0] or 0),
+                "sql_auto": int(s_row[1] or 0),
+                "manual": int(s_row[2] or 0),
+                "assets": int(s_row[3] or 0),
+            },
+            "metrics": rows,
+        }
+
+    def upsert_metrics(self, items: list[dict[str, Any]], default_source_type: str = "manual") -> dict[str, Any]:
+        if self.mode != "postgres":
+            raise RuntimeError("Metric catalog requires PostgreSQL mode")
+        saved = 0
+        with self._pg_conn() as conn:
+            self._ensure_metrics_table(conn)
+            with conn.cursor() as cur:
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    asset_name = str(it.get("asset_name", "")).strip().lower()
+                    metric_name = str(it.get("metric_name", "")).strip()
+                    column_name = str(it.get("column_name", "")).strip().lower()
+                    if not asset_name or not (metric_name or column_name):
+                        continue
+                    if not metric_name:
+                        metric_name = column_name
+                    source_type = str(it.get("source_type", default_source_type)).strip() or default_source_type
+                    if source_type not in ("sql_auto", "manual"):
+                        source_type = "manual"
+                    metric_code = str(it.get("metric_code", column_name)).strip()
+                    metric_id = str(it.get("metric_id", "")).strip()
+                    if not metric_id:
+                        prefix = "manual" if source_type == "manual" else "sql"
+                        slug = column_name or metric_code or metric_name
+                        metric_id = f"{prefix}::{asset_name}::{slug}"
+                    cur.execute(
+                        """
+                        INSERT INTO rag_metrics (
+                            metric_id, metric_name, metric_code, asset_name, column_name,
+                            expression, description, domain, source_type, repo_name, job_id, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                        ON CONFLICT (metric_id) DO UPDATE SET
+                            metric_name = EXCLUDED.metric_name,
+                            metric_code = EXCLUDED.metric_code,
+                            asset_name = EXCLUDED.asset_name,
+                            column_name = EXCLUDED.column_name,
+                            expression = EXCLUDED.expression,
+                            description = EXCLUDED.description,
+                            domain = EXCLUDED.domain,
+                            source_type = EXCLUDED.source_type,
+                            repo_name = EXCLUDED.repo_name,
+                            job_id = EXCLUDED.job_id,
+                            updated_at = NOW()
+                        """,
+                        (
+                            metric_id,
+                            metric_name,
+                            metric_code,
+                            asset_name,
+                            column_name,
+                            str(it.get("expression", "")).strip()[:500],
+                            str(it.get("description", "")).strip()[:500],
+                            str(it.get("domain", "")).strip()[:80],
+                            source_type,
+                            str(it.get("repo_name", "")).strip(),
+                            str(it.get("job_id", "")).strip(),
+                        ),
+                    )
+                    saved += 1
+            conn.commit()
+        return {"saved": saved}
+
+    def delete_metric(self, metric_id: str) -> dict[str, Any]:
+        if self.mode != "postgres":
+            raise RuntimeError("Metric catalog requires PostgreSQL mode")
+        with self._pg_conn() as conn:
+            self._ensure_metrics_table(conn)
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM rag_metrics WHERE metric_id = %s", (metric_id,))
+                deleted = cur.rowcount or 0
+            conn.commit()
+        return {"metric_id": metric_id, "deleted": deleted}
+
+    def extract_metrics_from_stored_sql(self) -> dict[str, Any]:
+        """Fast static backfill: extract metric definitions from all already-synced SQL chunks in PG (zero LLM)."""
+        if self.mode != "postgres":
+            raise RuntimeError("Metric extraction requires PostgreSQL mode")
+        from parsers.sql_parser import extract_metric_definitions
+
+        extracted_rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        chunks_scanned = 0
+
+        with self._pg_conn() as conn:
+            self._ensure_metrics_table(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT c.job_id, c.repo_name, c.code_text, c.metadata, j.sinks
+                    FROM rag_code_chunks c
+                    JOIN rag_jobs j ON j.job_id = c.job_id
+                    WHERE c.chunk_type = 'sql_task'
+                    ORDER BY c.job_id, c.chunk_id
+                    """
+                )
+                sql_rows = cur.fetchall()
+
+            for job_id, repo_name, code_text, meta, sinks in sql_rows:
+                chunks_scanned += 1
+                meta_d = meta if isinstance(meta, dict) else {}
+                dialect = str(meta_d.get("dialect", "postgres") or "postgres")
+                fb_targets = list(meta_d.get("targets") or [])
+                if not fb_targets and isinstance(sinks, list):
+                    fb_targets = [s.get("name", "") for s in sinks if isinstance(s, dict) and s.get("name")]
+                mdefs = extract_metric_definitions(
+                    sql_text=code_text or "",
+                    dialect=dialect,
+                    fallback_targets=fb_targets,
+                )
+                for md in mdefs:
+                    mid = f"sql::{md['asset_name']}::{md['column_name']}"
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    extracted_rows.append(
+                        {
+                            "metric_id": mid,
+                            "metric_name": md["metric_name"],
+                            "metric_code": md["metric_code"],
+                            "asset_name": md["asset_name"],
+                            "column_name": md["column_name"],
+                            "expression": md["expression"],
+                            "description": md["description"],
+                            "source_type": "sql_auto",
+                            "repo_name": repo_name or "",
+                            "job_id": job_id or "",
+                        }
+                    )
+
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM rag_metrics WHERE source_type = 'sql_auto'")
+            conn.commit()
+
+        upsert_res = self.upsert_metrics(extracted_rows, default_source_type="sql_auto")
+        assets_covered = len({r["asset_name"] for r in extracted_rows})
+        return {
+            "chunks_scanned": chunks_scanned,
+            "metrics_extracted": upsert_res["saved"],
+            "assets_covered": assets_covered,
+        }

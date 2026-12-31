@@ -20,13 +20,15 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -270,6 +272,20 @@ class RagHttpHandler(BaseHTTPRequestHandler):
             self._send_json(200, load_llm_settings(masked=True))
             return
 
+        if path == "/api/v1/metrics":
+            if not self._check_auth():
+                return
+            try:
+                qs = parse_qs(urlparse(self.path).query)
+                kw = (qs.get("q") or [""])[0]
+                asset = (qs.get("asset") or [""])[0]
+                stype = (qs.get("source_type") or [""])[0]
+                limit = int((qs.get("limit") or ["200"])[0])
+                self._send_json(200, ENGINE.list_metrics(keyword=kw, asset=asset, source_type=stype, limit=limit))
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
         if path == "/api/v1/repos":
             if not self._check_auth():
                 return
@@ -337,6 +353,15 @@ class RagHttpHandler(BaseHTTPRequestHandler):
             model_id = unquote(path.split("/api/v1/llm-models/", 1)[1]).strip("/")
             try:
                 self._send_json(200, delete_llm_model(model_id))
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path.startswith("/api/v1/metrics/"):
+            metric_id = unquote(path.split("/api/v1/metrics/", 1)[1]).strip("/")
+            try:
+                assert ENGINE is not None
+                self._send_json(200, ENGINE.delete_metric(metric_id))
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
             return
@@ -622,6 +647,40 @@ class RagHttpHandler(BaseHTTPRequestHandler):
                         "related_1hop_chunks": search_res.get("related_1hop_chunks", []),
                     },
                 )
+            elif path == "/api/v1/metric-impact":
+                target = str(body.get("target", "")).strip()
+                if not target:
+                    self._send_json(400, {"error": "target is required"})
+                    return
+                max_hops = int(body.get("max_hops", 5))
+                self._send_json(200, ENGINE.query_metric_impact(target=target, max_hops=max_hops))
+            elif path == "/api/v1/metrics/extract-sql":
+                self._send_json(200, ENGINE.extract_metrics_from_stored_sql())
+            elif path == "/api/v1/metrics":
+                items: list[dict[str, Any]] = []
+                if isinstance(body.get("csv"), str) and body["csv"].strip():
+                    reader = csv.DictReader(io.StringIO(body["csv"].strip()))
+                    for row in reader:
+                        clean_row = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k}
+                        items.append(
+                            {
+                                "metric_name": clean_row.get("metric_name") or clean_row.get("指标名") or clean_row.get("name") or "",
+                                "asset_name": clean_row.get("asset_name") or clean_row.get("表名") or clean_row.get("table") or clean_row.get("topic") or "",
+                                "column_name": clean_row.get("column_name") or clean_row.get("字段名") or clean_row.get("column") or "",
+                                "description": clean_row.get("description") or clean_row.get("口径") or clean_row.get("口径说明") or "",
+                                "domain": clean_row.get("domain") or clean_row.get("业务域") or "",
+                                "expression": clean_row.get("expression") or clean_row.get("公式") or "",
+                                "source_type": "manual",
+                            }
+                        )
+                elif isinstance(body.get("items"), list):
+                    items = body["items"]
+                elif body.get("asset_name"):
+                    items = [body]
+                if not items:
+                    self._send_json(400, {"error": "Provide 'asset_name'+'metric_name', 'items' list, or 'csv' text"})
+                    return
+                self._send_json(200, ENGINE.upsert_metrics(items, default_source_type="manual"))
             elif path == "/api/v1/search":
                 res = ENGINE.search_code_and_logic(
                     query=body["query"],

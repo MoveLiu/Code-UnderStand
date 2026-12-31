@@ -109,6 +109,18 @@ def analyze_impact(target: str, max_hops: int = 5) -> str:
 
 
 @mcp.tool()
+def query_metric_impact(target: str, max_hops: int = 5) -> str:
+    """Deterministically list all downstream business metrics impacted by a table, Kafka topic, or job.
+
+    Args:
+        target: Upstream business table name, Kafka topic, or job_id.
+        max_hops: Maximum downstream traversal depth (default 5).
+    """
+    res = _get_engine().query_metric_impact(target=target, max_hops=max_hops)
+    return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
 def trace_lineage_chain(
     query: str,
     target_asset: str = "",

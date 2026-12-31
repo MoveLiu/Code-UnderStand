@@ -173,6 +173,35 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "query_metric_impact",
+        "title": "业务表 → 受影响指标清单查询",
+        "description": (
+            "Given a business table, Kafka topic, or job, deterministically traverse downstream lineage "
+            "and list all impacted metrics mounted on downstream DWS/ADS tables or topics (SQL auto-extracted + manual catalog)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Upstream business table name, Kafka topic, or job_id.",
+                },
+                "max_hops": {
+                    "type": "integer",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Maximum downstream lineage traversal depth.",
+                },
+            },
+            "required": ["target"],
+        },
+        "example_args": {
+            "target": "ods.order_detail",
+            "max_hops": 5,
+        },
+    },
+    {
         "name": "get_job_card",
         "title": "作业拓扑画像卡 (Job Card)",
         "description": (
@@ -311,6 +340,13 @@ def execute_mcp_tool(engine: CodeRagEngine, name: str, arguments: dict[str, Any]
             raise ValueError("Missing required argument: target")
         max_hops = int(args.get("max_hops", 5))
         return engine.analyze_impact(target=target, max_hops=max_hops)
+
+    if name == "query_metric_impact":
+        target = str(args.get("target", "")).strip()
+        if not target:
+            raise ValueError("Missing required argument: target")
+        max_hops = int(args.get("max_hops", 5))
+        return engine.query_metric_impact(target=target, max_hops=max_hops)
 
     if name == "get_job_card":
         job_query = str(args.get("job_query", "")).strip()

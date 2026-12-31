@@ -917,6 +917,12 @@ class RepoManager:
 
                 cur.execute("DELETE FROM rag_jobs WHERE repo_name = %s", (repo_name,))
                 jobs_del = cur.rowcount or 0
+                cur.execute("SELECT to_regclass('public.rag_metrics')")
+                if (cur.fetchone() or [None])[0]:
+                    cur.execute(
+                        "DELETE FROM rag_metrics WHERE repo_name = %s AND source_type = 'sql_auto'",
+                        (repo_name,),
+                    )
             conn.commit()
         return {
             "jobs_deleted": jobs_del,

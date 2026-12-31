@@ -41,6 +41,15 @@ DIALECT_MAP = {
 
 TMP_SCHEMAS = {"tmp", "pg_temp"}
 
+TECH_SKIP_COLS = {
+    "id", "dt", "ds", "pt", "stat_date", "biz_date", "date_id", "day_id",
+    "etl_time", "dw_create_time", "dw_update_time", "create_time", "update_time",
+    "created_at", "updated_at", "gmt_create", "gmt_modified", "load_time",
+    "insert_time", "sync_time", "is_deleted", "del_flag", "tenant_id",
+}
+INLINE_COMMENT_RE = re.compile(r"(?:--([^\n]+)|/\*([^*]+)\*/)")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
 
 def normalize_table_name(table: exp.Table) -> str:
     parts = [p for p in [table.catalog, table.db, table.name] if p]
@@ -187,13 +196,179 @@ def analyze_sql_block(sql_text: str, dialect: str) -> dict[str, Any]:
                         if alias_name and alias_name not in metrics:
                             metrics.append(alias_name)
 
+    metric_defs = extract_metric_definitions(
+        sql_text=sql_text,
+        dialect=dialect,
+        fallback_targets=[t for t in sorted(targets) if not is_tmp_table(t)],
+    )
+
     return {
         "sources": sorted(sources - staging_tables),
         "targets": sorted(targets),
         "staging_tables": sorted(staging_tables),
         "metrics": metrics[:60],
+        "metric_defs": metric_defs[:80],
         "parse_errors": parse_errors,
     }
+
+
+def _build_line_comment_map(sql_text: str) -> dict[str, str]:
+    """Map column/alias tokens appearing on SQL lines to their inline -- or /* */ comments."""
+    cmap: dict[str, str] = {}
+    for raw_line in sql_text.splitlines():
+        m = INLINE_COMMENT_RE.search(raw_line)
+        if not m:
+            continue
+        comment = (m.group(1) or m.group(2) or "").strip(" -*/\t")
+        if not comment or len(comment) > 120:
+            continue
+        code_part = raw_line[: m.start()].strip().rstrip(",")
+        if not code_part:
+            continue
+        # Look for `AS col_name` or trailing identifier
+        m_as = re.search(r"\bAS\s+[\"`]?([a-zA-Z_][a-zA-Z0-9_]*)[\"`]?\s*$", code_part, re.IGNORECASE)
+        if m_as:
+            cmap[m_as.group(1).lower()] = comment
+            continue
+        m_col = re.search(r"(?:\.|^)[\"`]?([a-zA-Z_][a-zA-Z0-9_]*)[\"`]?\s*$", code_part)
+        if m_col:
+            cmap[m_col.group(1).lower()] = comment
+    return cmap
+
+
+def extract_metric_definitions(
+    sql_text: str,
+    dialect: str = "postgres",
+    fallback_targets: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """
+    Lightweight static extraction of output metric/column definitions from INSERT/CTAS SQL statements.
+    Zero LLM calls; captures column_name, calculation expression, and inline Chinese comments.
+    """
+    sanitized = sanitize_sql(sql_text)
+    if not sanitized:
+        return []
+
+    comment_map = _build_line_comment_map(sql_text)
+    # Detect Hologres partition swap targets (final target table for staging partition inserts)
+    attach_map: dict[str, str] = {}
+    for m in ATTACH_PARTITION_RE.finditer(sanitized):
+        final_tbl = m.group(1).replace('"', "").replace("`", "").lower()
+        staging_tbl = m.group(2).replace('"', "").replace("`", "").lower()
+        if final_tbl and staging_tbl:
+            attach_map[staging_tbl] = final_tbl
+            attach_map[staging_tbl.split(".")[-1]] = final_tbl
+
+    try:
+        statements = sqlglot.parse(sanitized, read=dialect)
+    except Exception:
+        return []
+
+    results: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    fb_target = next((t for t in (fallback_targets or []) if t and not is_tmp_table(t)), "")
+
+    for stmt in statements:
+        if not isinstance(stmt, (exp.Insert, exp.Create)):
+            continue
+
+        # Identify target table and optional explicit INSERT column list
+        target_tbl = ""
+        insert_cols: list[str] = []
+        this_node = stmt.this
+        if isinstance(this_node, exp.Schema):
+            if isinstance(this_node.this, exp.Table):
+                target_tbl = normalize_table_name(this_node.this)
+            for col_expr in this_node.expressions or []:
+                if isinstance(col_expr, exp.Identifier):
+                    insert_cols.append(col_expr.name.lower())
+        elif isinstance(this_node, exp.Table):
+            target_tbl = normalize_table_name(this_node)
+
+        # Map staging partition table back to final parent table if attached
+        if target_tbl in attach_map:
+            target_tbl = attach_map[target_tbl]
+        elif target_tbl.split(".")[-1] in attach_map:
+            target_tbl = attach_map[target_tbl.split(".")[-1]]
+
+        if not target_tbl or is_tmp_table(target_tbl):
+            if fb_target:
+                target_tbl = fb_target
+            else:
+                continue
+
+        # Find outer SELECT expression of INSERT / CTAS
+        query_expr = stmt.expression
+        if isinstance(query_expr, exp.Union):
+            select_node = query_expr.this if isinstance(query_expr.this, exp.Select) else query_expr.find(exp.Select)
+        elif isinstance(query_expr, exp.Select):
+            select_node = query_expr
+        else:
+            select_node = stmt.find(exp.Select)
+
+        if select_node is None:
+            continue
+
+        for idx, proj in enumerate(select_node.expressions):
+            if isinstance(proj, exp.Star):
+                continue
+
+            # Determine column name
+            col_name = ""
+            if isinstance(proj, exp.Alias) and proj.alias:
+                col_name = proj.alias.lower()
+            elif idx < len(insert_cols) and insert_cols[idx]:
+                col_name = insert_cols[idx]
+            elif isinstance(proj, exp.Column) and proj.name:
+                col_name = proj.name.lower()
+
+            if not col_name:
+                continue
+
+            inline_comment = comment_map.get(col_name, "")
+            is_computed = bool(
+                proj.find(exp.AggFunc)
+                or proj.find(exp.Case)
+                or proj.find(exp.Binary)
+                or proj.find(exp.Coalesce)
+                or proj.find(exp.Window)
+            )
+            has_cjk_comment = bool(CJK_RE.search(inline_comment))
+
+            # Skip pure technical audit/partition columns unless explicitly computed or commented in Chinese
+            if col_name in TECH_SKIP_COLS and not has_cjk_comment:
+                continue
+            # Keep computed metrics, commented columns, or DWS/ADS/DM output columns
+            tbl_leaf = target_tbl.split(".")[-1]
+            is_mart_table = any(
+                k in tbl_leaf for k in ("ads_", "dws_", "dm_", "rpt_", "metric", "stat", "day_", "month_", "year_")
+            )
+            if not (is_computed or has_cjk_comment or is_mart_table):
+                continue
+
+            key = (target_tbl, col_name)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            raw_expr = proj.this if isinstance(proj, exp.Alias) else proj
+            expr_sql = raw_expr.sql(dialect=dialect)
+            if len(expr_sql) > 280:
+                expr_sql = expr_sql[:280] + "..."
+
+            metric_name = inline_comment if has_cjk_comment else col_name
+            results.append(
+                {
+                    "asset_name": target_tbl,
+                    "column_name": col_name,
+                    "metric_name": metric_name,
+                    "metric_code": col_name,
+                    "expression": expr_sql,
+                    "description": inline_comment,
+                }
+            )
+
+    return results
 
 
 def parse_sql_file(
@@ -269,6 +444,7 @@ def parse_sql_file(
                     "sources": t_sources,
                     "targets": t_targets,
                     "metrics": analysis["metrics"],
+                    "metric_defs": analysis.get("metric_defs", []),
                     "parse_errors": analysis["parse_errors"],
                 },
             }

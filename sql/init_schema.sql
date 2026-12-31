@@ -92,3 +92,23 @@ CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON rag_code_chunks USING GIN (content_
 CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw
     ON rag_code_chunks USING hnsw (embedding vector_cosine_ops)
     WITH (m = 16, ef_construction = 64);
+
+-- 4. 轻量指标目录表 (自动从 SQL 提取 + 手动/CSV 导入，挂接在表/Topic 血缘末端)
+CREATE TABLE IF NOT EXISTS rag_metrics (
+    metric_id        TEXT PRIMARY KEY,              -- e.g. "sql::dws.order_day::total_power" or "manual::..."
+    metric_name      TEXT NOT NULL,                 -- 指标中文名或业务名
+    metric_code      TEXT DEFAULT '',               -- 指标英文编码
+    asset_name       TEXT NOT NULL,                 -- 所属表名或 Kafka Topic（与 rag_lineage_edges 对齐）
+    column_name      TEXT DEFAULT '',               -- 对应字段名
+    expression       TEXT DEFAULT '',               -- SQL 计算表达式或口径公式
+    description      TEXT DEFAULT '',               -- 业务口径说明 / 注释
+    domain           TEXT DEFAULT '',               -- 业务域（可选）
+    source_type      TEXT NOT NULL DEFAULT 'sql_auto', -- 'sql_auto' | 'manual'
+    repo_name        TEXT DEFAULT '',               -- 来源仓库（sql_auto 随仓库更新/删除，manual 永久保留）
+    job_id           TEXT DEFAULT '',               -- 来源作业 ID
+    updated_at       TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rag_metrics_asset ON rag_metrics (lower(asset_name));
+CREATE INDEX IF NOT EXISTS idx_rag_metrics_repo ON rag_metrics (repo_name);
+CREATE INDEX IF NOT EXISTS idx_rag_metrics_source ON rag_metrics (source_type);

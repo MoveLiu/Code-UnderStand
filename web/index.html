@@ -528,6 +528,8 @@
           </select>
           <button class="btn btn-primary" id="btnLineageQuery" onclick="runLineageQuery()">查询血缘 DAG</button>
           <button class="btn btn-danger" id="btnBlastRadius" onclick="runBlastRadius()" title="评估改动该表/Topic/作业的下游爆炸半径（Blast Radius）">💥 爆炸半径评估</button>
+          <button class="btn btn-success" id="btnMetricImpact" onclick="runMetricImpact()" title="按血缘确定性反查该业务表/Topic 下游受影响的全部指标">📊 查受影响指标</button>
+          <button class="btn btn-ghost" onclick="openMetricsModal()" title="查看 SQL 自动提取的指标，或通过 CSV/表单批量导入业务指标">🗂 指标目录</button>
         </div>
       </div>
       <div id="lineageResultBox" class="hidden" style="margin-bottom:22px;"></div>
@@ -735,6 +737,64 @@
         <div style="display:flex;gap:10px;margin-left:auto;">
           <button class="btn btn-ghost" onclick="closeProjectModal()">取消</button>
           <button class="btn btn-primary" id="btnSaveProjectCfg" onclick="saveProjectConfig()">保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- METRIC CATALOG MODAL -->
+  <div id="metricsModal" class="modal-mask">
+    <div class="modal" style="width:820px;max-height:90vh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h3 style="color:#4ade80;margin:0;">🗂 指标目录管理（SQL 自动提取 + 自定义导入）</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeMetricsModal()">关闭</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <div id="metricsCatalogSummary" style="font-size:12.5px;color:var(--muted);">加载中...</div>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="metricFilterKw" placeholder="搜索指标名/表名/字段..." style="width:200px;" onkeydown="if(event.key==='Enter') loadMetricsCatalog()" />
+          <select id="metricFilterSrc" onchange="loadMetricsCatalog()">
+            <option value="">全部来源</option>
+            <option value="manual">人工导入</option>
+            <option value="sql_auto">SQL 自动提取</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" onclick="loadMetricsCatalog()">筛选</button>
+          <button class="btn btn-primary btn-sm" id="btnExtractSqlMetrics" onclick="triggerSqlMetricExtract()">⚡ 从存量 SQL 提取</button>
+        </div>
+      </div>
+
+      <div style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;">
+        <table>
+          <thead>
+            <tr>
+              <th>指标名</th>
+              <th>所属表 / Topic</th>
+              <th>字段</th>
+              <th>来源</th>
+              <th style="width:66px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="metricsCatalogBody">
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px;">
+          <strong style="font-size:13px;color:#93c5fd;">+ 单条录入指标</strong>
+          <div style="display:grid;gap:6px;margin-top:8px;">
+            <input type="text" id="mcName" placeholder="指标中文名（如：逆变器日发电量）" />
+            <input type="text" id="mcAsset" placeholder="所属表或 Topic（如：dws.order_day_data）" />
+            <input type="text" id="mcCol" placeholder="字段名（可选，如：day_power_kwh）" />
+            <input type="text" id="mcDesc" placeholder="业务口径说明（可选）" />
+            <button class="btn btn-success btn-sm" onclick="saveManualMetric()">保存指标</button>
+          </div>
+        </div>
+        <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px;">
+          <strong style="font-size:13px;color:#93c5fd;">📥 CSV 批量导入（首行为表头）</strong>
+          <textarea id="mcCsvInput" class="mcp-editor" style="min-height:112px;margin-top:8px;font-size:11.5px;" placeholder="metric_name,asset_name,column_name,description,domain&#10;日订单总额,dws.order_day_data,total_amount,当日已支付订单金额汇总,交易域"></textarea>
+          <button class="btn btn-primary btn-sm" style="margin-top:6px;width:100%;" onclick="importMetricsCsv()">批量导入 CSV</button>
         </div>
       </div>
     </div>
@@ -2121,6 +2181,230 @@
       } finally {
         btn.disabled = false;
         btn.textContent = "▶ 发送 tools/call";
+      }
+    }
+
+    async function runMetricImpact() {
+      const target = document.getElementById("qLineageTarget").value.trim();
+      const max_hops = parseInt(document.getElementById("qLineageHops").value, 10) || 5;
+      if (!target) {
+        showToast("请输入业务表名、Kafka Topic 或 Job ID", true);
+        return;
+      }
+      const btn = document.getElementById("btnMetricImpact");
+      const box = document.getElementById("lineageResultBox");
+      btn.disabled = true;
+      btn.textContent = "查询指标中...";
+      box.classList.remove("hidden");
+      box.innerHTML = `<div class="ref-card" style="color:var(--muted);">正在按血缘追踪 <code>${escapeHtml(target)}</code> 下游受影响的全部指标...</div>`;
+      try {
+        const res = await fetch("/api/v1/metric-impact", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target, max_hops })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "指标影响查询失败");
+
+        const metrics = data.metrics || [];
+        const riskColor = data.risk_level === "HIGH" ? "#ef4444" : (data.risk_level === "MEDIUM" ? "#f59e0b" : "#22c55e");
+        let html = `
+          <div class="answer-card" style="border-color:rgba(34,197,94,0.45);">
+            <div class="answer-header">
+              <div>
+                <strong style="font-size:15px;color:#4ade80;">📊 业务表受影响指标清单：<code>${escapeHtml(data.target)}</code></strong>
+                <span class="badge" style="margin-left:8px;background:${riskColor};color:#fff;">风险 ${escapeHtml(data.risk_level || "LOW")}</span>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <span style="font-size:12px;color:var(--muted);">命中指标 <strong>${metrics.length}</strong> 个 ｜ 涉及表 ${(data.affected_tables || []).length} 张 ｜ 下游作业 ${data.total_downstream_jobs || 0} 个</span>
+                <button class="btn btn-ghost btn-sm" onclick="openMetricsModal()">🗂 管理指标目录</button>
+              </div>
+            </div>
+        `;
+        if (!metrics.length) {
+          html += `
+            <div style="font-size:13px;color:var(--muted);line-height:1.7;">
+              当前在 <strong>${(data.affected_tables || []).length}</strong> 张下游表与 <strong>${(data.affected_topics || []).length}</strong> 个 Topic 上暂未命中已登记指标。<br/>
+              你可以点击右上角 <strong>「🗂 管理指标目录 → ⚡ 从存量 SQL 提取」</strong> 自动提取离线 SQL 指标，或直接 CSV 导入实时/业务指标；
+              也可以点击下方按钮直接让大模型按链路代码推导：
+              <div style="margin-top:10px;">
+                <button class="btn btn-primary btn-sm" onclick="deepDiveMetric('${escapeHtml(target)}', '', '下游受影响指标')">🤖 用 AI 链路串联推导受影响指标</button>
+              </div>
+            </div>
+          `;
+        } else {
+          html += `
+            <div class="table-wrap" style="max-height:420px;overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:58px;">跳数</th>
+                    <th>受影响指标</th>
+                    <th>所属表 / Topic · 字段</th>
+                    <th>计算公式 / 业务口径</th>
+                    <th style="width:86px;">来源</th>
+                    <th style="width:92px;">按需深挖</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${metrics.map(m => {
+                    const srcBadge = m.source_type === "manual"
+                      ? `<span class="badge b-synced">人工目录</span>`
+                      : `<span class="badge b-sql">SQL提取</span>`;
+                    const exprOrDesc = [m.description, m.expression].filter(Boolean).join(" ｜ ");
+                    return `
+                      <tr>
+                        <td class="mono">${m.hop === 0 ? "本表" : m.hop + " 跳"}</td>
+                        <td><strong>${escapeHtml(m.metric_name)}</strong>${m.domain ? `<div style="font-size:11px;color:var(--muted);">${escapeHtml(m.domain)}</div>` : ""}</td>
+                        <td class="mono" style="font-size:12px;">${escapeHtml(m.asset_name)}${m.column_name ? `.${escapeHtml(m.column_name)}` : ""}</td>
+                        <td style="font-size:12px;color:#cbd5e1;max-width:340px;word-break:break-all;">${escapeHtml(exprOrDesc.slice(0, 180))}</td>
+                        <td>${srcBadge}</td>
+                        <td><button class="btn btn-ghost btn-sm" onclick="deepDiveMetric('${escapeHtml(m.asset_name)}', '${escapeHtml(m.column_name)}', '${escapeHtml(m.metric_name)}')">🤖 深挖</button></td>
+                      </tr>
+                    `;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
+        }
+        html += `</div>`;
+        box.innerHTML = html;
+      } catch (e) {
+        box.innerHTML = `<div class="ref-card" style="color:#fca5a5;">指标影响查询出错：${escapeHtml(e.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📊 查受影响指标";
+      }
+    }
+
+    function deepDiveMetric(asset, col, name) {
+      const srcTarget = document.getElementById("qLineageTarget").value.trim();
+      const q = col
+        ? `上游 ${srcTarget} 变更如何影响 ${asset}.${col}（${name}）？请串联上下游代码说明计算口径与字段流转。`
+        : `如果 ${srcTarget} 发生变更，下游 ${asset} 的 ${name} 会受到什么影响？请串联上下游代码分析。`;
+      document.getElementById("qSearchText").value = q;
+      document.getElementById("qSearchAsset").value = asset || srcTarget;
+      document.getElementById("optChainLineage").checked = true;
+      document.getElementById("optUseLlm").checked = true;
+      runCodeSearch();
+    }
+
+    function openMetricsModal() {
+      document.getElementById("metricsModal").style.display = "flex";
+      loadMetricsCatalog();
+    }
+
+    function closeMetricsModal() {
+      document.getElementById("metricsModal").style.display = "none";
+    }
+
+    async function loadMetricsCatalog() {
+      const kw = document.getElementById("metricFilterKw").value.trim();
+      const src = document.getElementById("metricFilterSrc").value;
+      const body = document.getElementById("metricsCatalogBody");
+      try {
+        const res = await fetch(`/api/v1/metrics?q=${encodeURIComponent(kw)}&source_type=${encodeURIComponent(src)}&limit=150`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "加载失败");
+        const s = data.summary || {};
+        document.getElementById("metricsCatalogSummary").textContent =
+          `总指标 ${s.total || 0} 条（SQL 自动提取 ${s.sql_auto || 0} ｜ 人工导入 ${s.manual || 0}），覆盖 ${s.assets || 0} 张表/Topic`;
+        const rows = data.metrics || [];
+        if (!rows.length) {
+          body.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">暂无指标，点击“⚡ 从存量 SQL 提取”或下方导入。</td></tr>`;
+          return;
+        }
+        body.innerHTML = rows.map(m => `
+          <tr>
+            <td><strong>${escapeHtml(m.metric_name)}</strong></td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(m.asset_name)}</td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(m.column_name || "-")}</td>
+            <td>${m.source_type === "manual" ? '<span class="badge b-synced">人工</span>' : '<span class="badge b-sql">SQL</span>'}</td>
+            <td><button class="btn btn-danger btn-sm" onclick="deleteMetricItem('${escapeHtml(m.metric_id)}')">删</button></td>
+          </tr>
+        `).join("");
+      } catch (e) {
+        body.innerHTML = `<tr><td colspan="5" style="color:#fca5a5;padding:14px;">加载失败: ${escapeHtml(e.message)}</td></tr>`;
+      }
+    }
+
+    async function triggerSqlMetricExtract() {
+      const btn = document.getElementById("btnExtractSqlMetrics");
+      btn.disabled = true;
+      btn.textContent = "提取中...";
+      try {
+        const res = await fetch("/api/v1/metrics/extract-sql", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "提取失败");
+        showToast(`提取完成：扫描 ${data.chunks_scanned} 个 SQL 块，入库 ${data.metrics_extracted} 条指标（覆盖 ${data.assets_covered} 张表）`);
+        await loadMetricsCatalog();
+      } catch (e) {
+        showToast("提取失败: " + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ 从存量 SQL 提取";
+      }
+    }
+
+    async function saveManualMetric() {
+      const metric_name = document.getElementById("mcName").value.trim();
+      const asset_name = document.getElementById("mcAsset").value.trim();
+      const column_name = document.getElementById("mcCol").value.trim();
+      const description = document.getElementById("mcDesc").value.trim();
+      if (!metric_name || !asset_name) {
+        showToast("请填写指标名和所属表/Topic", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/v1/metrics", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metric_name, asset_name, column_name, description, source_type: "manual" })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "保存失败");
+        showToast(`已保存指标：${metric_name}`);
+        document.getElementById("mcName").value = "";
+        document.getElementById("mcCol").value = "";
+        document.getElementById("mcDesc").value = "";
+        await loadMetricsCatalog();
+      } catch (e) {
+        showToast("保存失败: " + e.message, true);
+      }
+    }
+
+    async function importMetricsCsv() {
+      const csv = document.getElementById("mcCsvInput").value.trim();
+      if (!csv) {
+        showToast("请粘贴 CSV 内容", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/v1/metrics", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ csv })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "导入失败");
+        showToast(`CSV 批量导入成功：共保存 ${data.saved} 条指标`);
+        document.getElementById("mcCsvInput").value = "";
+        await loadMetricsCatalog();
+      } catch (e) {
+        showToast("导入失败: " + e.message, true);
+      }
+    }
+
+    async function deleteMetricItem(metricId) {
+      try {
+        const res = await fetch(`/api/v1/metrics/${encodeURIComponent(metricId)}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "删除失败");
+        showToast("已删除指标");
+        await loadMetricsCatalog();
+      } catch (e) {
+        showToast("删除失败: " + e.message, true);
       }
     }
 
